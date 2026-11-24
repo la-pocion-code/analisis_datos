@@ -39,8 +39,17 @@ Documentación extendida y roadmap del DW: `docs/ARQUITECTURA_DW.md`.
   `marts.map_*`. A demanda (ver sección Data Warehouse).
 - `cargar_bi_datasets.py` — sube a `marts.bi_*` los datasets que el BI de Power BI leía de archivos
   LOCALES (Drive → PG). A demanda (ver sección "BI Power BI").
-- `cargar_cuentas_clave.py` — reproduce en `marts.bi_cuentas_clave_ventas/bi_inventario_cclave/
-  bi_tiendas_cclave` las tablas de CUENTAS CLAVE (ventas/inventarios por retailer + países) desde Drive.
+- `cargar_cclave_intranet.py` — **CUENTAS CLAVE desde la intranet (2026-11-23)**. El sell-out y el
+  inventario de los retailers ya no se dejan en Drive: se suben en la intranet (Tableros -> Cargas de
+  cuentas clave) y este módulo copia lo VIGENTE a `marts.bi_cuentas_clave_ventas/bi_inventario_cclave/
+  bi_tiendas_cclave` (y hace upsert de `bi_cclave_cliente`). Lo llama `run_dw.py` en el tick `:00`,
+  antes del refresco de las MV; a mano: `comparar` (solo mira) y `cargar`. Lee tres vistas
+  `cclave_export_*` con un rol de solo lectura (`INTRANET_CCLAVE_URL`); sin la variable no hace nada.
+  ⚠ Tres guardas: cero filas, un retailer que pierde más de la mitad de sus unidades (se salta con
+  `--forzar`) y «sin cambios» (no recarga, para no mover `_loaded_at`). Ver `docs/cuentas_clave_migracion.md`.
+- `cargar_cuentas_clave.py` — el cargador ANTERIOR, desde Drive. ⚠⚠ **BLOQUEADO desde el 2026-11-23**:
+  reemplaza la tabla entera con lo que haya en Drive, y para LASKIN, Locatel, Novaventa y Pasteur los
+  Excel del histórico ya no están allí. Sus comandos de solo lectura siguen funcionando.
 - `cargar_marketing.py` — carga la hoja de MARKETING de la intranet (TRM de datos.gov.co +
   Supermetrics/GA4/Search Console/Shopify). ✅ Desde el 2026-08-05 funcionan **la TRM y el
   GASTO PUBLICITARIO** (Meta/Google/TikTok por la Query API de Supermetrics, probado contra

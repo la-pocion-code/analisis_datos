@@ -203,7 +203,7 @@ se edita el grupo en la intranet; no hay nada que correr aquí.
 | Cambió un Excel de zonas / clientes padres / categorías | `python cargar_mapeos.py` |
 | Cambió **un** dataset del BI (ajusté el presupuesto en Drive, p. ej.) | `python cargar_bi_datasets.py --dataset presupuesto_general` (solo ese, ~8 s, y refresca sus MV) |
 | Cambiaron varios datasets del BI (líneas/ofertas/nielsen/cartera/…) | `python cargar_bi_datasets.py` (todos, ~4 min) |
-| Cambió un archivo de CUENTAS CLAVE (ventas/inventarios por retailer) | `python cargar_cuentas_clave.py cargar` · `... inventarios` · `... tiendas` |
+| Llegó un archivo de CUENTAS CLAVE (sell-out o inventario de un retailer) | **Ya no se toca este repo**: se sube en la intranet (Tableros -> Cargas de cuentas clave) y el cron lo copia en el tick `:00`. Para no esperar: `python cargar_cclave_intranet.py cargar`. ⚠ `cargar_cuentas_clave.py` (Drive) está bloqueado: borraría el histórico |
 | Un **mes no cuadra** (partida doble ≠ 0) | `python etl_dw_marts.py --rebuild --desde AAAA-MM-01 --hasta AAAA-MM-31` |
 | El **año en curso** trae datos raros/borrados | `python etl_dw_marts.py --rebuild` |
 | Reconstruir **todo** desde cero | `python etl_dw_marts.py --full` |

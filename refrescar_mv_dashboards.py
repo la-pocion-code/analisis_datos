@@ -91,9 +91,10 @@ MVS_NIELSEN = (
 
 
 # ── CUENTAS CLAVE (sql/marts/29_cuentas_clave_dashboards.sql) — tick :00 ────────
-# El sell-out y el inventario llegan por `cargar_cuentas_clave.py`, que descarga 19
-# archivos de Drive: entre carga y carga no hay un dato nuevo que ganar. Son las tres
-# MV más baratas del lote (60.515 + 4.303 + 1.155 filas de origen).
+# El sell-out y el inventario llegan por `cargar_cclave_intranet.py` (desde el
+# 2026-11-23; antes `cargar_cuentas_clave.py` y 19 archivos de Drive), que corre en este
+# mismo tick justo antes: entre tick y tick no hay un dato nuevo que ganar. Son tres
+# de las MV más baratas del lote.
 #
 # ⚠ `mv_cclave_venta_mes` va primera porque es la que alimenta los KPIs y el ratio; el
 # inventario es una FOTO y el catálogo de tiendas casi no cambia, así que si el tick se

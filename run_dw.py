@@ -132,6 +132,19 @@ def main(conn):
         except Exception:
             logging.exception("Fallo en la carga de marketing")
 
+    # 2c) CUENTAS CLAVE: lo que los KAM subieron en la intranet (sell-out e inventario
+    #     de los retailers) se copia a `marts.bi_*`. Solo en el tick de cierre —las MV
+    #     de cuentas clave solo se refrescan ahí— y ANTES del refresco, para que este
+    #     recoja lo recién copiado. Sin `INTRANET_CCLAVE_URL` no hace nada.
+    #     ⚠ Import perezoso y sin tocar `ok`, por lo mismo que marketing: que la
+    #     intranet no responda no puede tumbar el ETL de Odoo ni repetir el cierre.
+    if completa:
+        try:
+            import cargar_cclave_intranet
+            cargar_cclave_intranet.cargar(refrescar_mv=False)
+        except Exception:
+            logging.exception("Fallo en la carga de cuentas clave desde la intranet")
+
     # 3) Refresco de las vistas materializadas que leen los dashboards de la
     #    intranet. Va AL FINAL para que recoja también lo que trajo el rebuild.
     #    Envuelto en try/except: si un tablero no se puede refrescar, el ETL

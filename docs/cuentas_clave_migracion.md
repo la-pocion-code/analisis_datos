@@ -1,5 +1,37 @@
 # Migración de CUENTAS CLAVE a `marts` (desde el Power Query del PBIX)
 
+> ## ⚠⚠ 2026-11-23 — el origen ya NO es Drive: es la intranet
+>
+> Medido ese día: la última carga era del 23-jul, había 12 archivos nuevos sin cargar, tres ya no
+> los leía este cargador (LASKIN perdió `FECHA`, Locatel pasó de `.csv` a `.xlsx`, Pasteur perdió
+> `TipoVenta`) y las carpetas de LASKIN, Locatel, Novaventa y Pasteur tenían **un solo archivo**:
+> el histórico ya no estaba. Como `cargar_cuentas_clave.py` reemplaza la tabla entera, correrlo
+> habría borrado ese histórico de `marts`, que era la única copia.
+>
+> **Lo que cambió**
+>
+> - Los archivos se suben en la intranet (*Tableros -> Cargas de cuentas clave*): borrador,
+>   revisión, aplicar. Cada fila queda con su archivo de origen y su fecha de subida, y el mapeo
+>   de columnas de cada retailer se edita allí. Contrato y runbook:
+>   `intranet/docs/dashboards/cuentas-clave-cargas.md`.
+> - `cargar_cclave_intranet.py` copia lo vigente a las MISMAS tablas (`bi_cuentas_clave_ventas`,
+>   `bi_inventario_cclave`, `bi_tiendas_cclave`) y hace upsert de `bi_cclave_cliente`. El DDL
+>   `29_cuentas_clave_dashboards.sql` y las MV **no cambian**. `run_dw.py` lo llama en el tick `:00`.
+> - Las tablas ganan tres columnas aditivas: `carga_id`, `archivo_origen`, `subido_en`.
+> - El histórico se sembró en la intranet desde las MV, así que quedó a **grano mensual**: en
+>   `bi_cuentas_clave_ventas` la `fecha` de lo anterior al corte es el día 1 del mes.
+> - `cargar_cuentas_clave.py` quedó **bloqueado** para `cargar`, `inventarios` y `tiendas`.
+>
+> **Variable nueva**: `INTRANET_CCLAVE_URL` (rol `etl_cclave_ro` de la base de la intranet, que solo
+> ve las vistas `cclave_export_*`). Sin ella el módulo no hace nada y lo dice en el log.
+>
+> **Conocido**: `foto_at` de `mv_cclave_inventario` es `_loaded_at`, o sea la hora de la copia y la
+> misma para todos los retailers. Publicar la fecha de subida de cada foto exige cambiar la MV
+> (`COALESCE(subido_en, _loaded_at)`), con su `DROP + CREATE` y volver a correr `24_rol_intranet.sql`.
+>
+> Lo de abajo es el registro de la migración original (jul-2026) y sigue valiendo como descripción
+> de los formatos de cada retailer.
+
 Contexto extraído del modelo **DASHBOARD POCION** (vía powerbi-modeling-mcp, 2026-07-23). Objetivo:
 que Power BI **no lea archivos locales** de cuentas clave, sino tablas de `marts` que un job en
 Railway actualice desde Google Drive. Hay 3 tablas del BI a reproducir:

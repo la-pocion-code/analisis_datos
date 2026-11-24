@@ -563,8 +563,26 @@ def cargar_ventas(incluir_ecuador=False):
     _refrescar_mv("bi_cuentas_clave_ventas", ok)
 
 
+BLOQUEO = """
+ESTE CARGADOR ESTA BLOQUEADO (2026-11-23).
+
+El sell-out y el inventario de cuentas clave ya no salen de Drive: se suben en la intranet
+(Tableros -> Cargas de cuentas clave) y `cargar_cclave_intranet.py` los copia a marts.
+
+Este script REEMPLAZA la tabla entera con lo que encuentre en Drive, y para LASKIN,
+Locatel, Novaventa y Pasteur los Excel del historico ya no estan alli: correrlo borraria
+su historico de marts. Los comandos de solo lectura (sin argumentos, `val_inv`) siguen
+funcionando.
+
+Si de verdad hay que volver a cargar desde Drive, define CCLAVE_PERMITIR_DRIVE=1.
+"""
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    import os
+    if cmd in ("cargar", "inventarios", "tiendas") and os.getenv("CCLAVE_PERMITIR_DRIVE") != "1":
+        sys.exit(BLOQUEO)
     if cmd == "cargar":
         cargar_ventas(incluir_ecuador="ecuador" in sys.argv)
         return
