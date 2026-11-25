@@ -7,7 +7,7 @@ quedan con su archivo de origen y su fecha de subida. Este módulo copia lo VIGE
 allí a las tablas de siempre, y nada más cambia: las MV `mv_cclave_*`, su DDL
 (`sql/marts/29_cuentas_clave_dashboards.sql`) y el tablero siguen igual.
 
-    intranet (vistas cclave_export_*)  --este módulo-->  marts.bi_cuentas_clave_ventas
+    intranet (GET .../export/, HTTPS)  --este módulo-->  marts.bi_cuentas_clave_ventas
                                                          marts.bi_inventario_cclave
                                                          marts.bi_tiendas_cclave
                                                          marts.bi_cclave_cliente (upsert)
@@ -23,11 +23,24 @@ En el cron lo llama `run_dw.py` en el tick :00, antes del refresco de las MV.
 para cuatro retailers los Excel del histórico ya no están en Drive, y ese cargador
 reescribe la tabla ENTERA con lo que encuentre, así que correrlo borraría su histórico.
 
-⚠⚠ La conexión a la intranet es de SOLO LECTURA y por un rol propio (`etl_cclave_ro`)
-que solo ve tres vistas. Va en `INTRANET_CCLAVE_URL`. Sin esa variable este módulo NO
-hace nada y lo dice: no es un error, es que el puente aún no se ha encendido.
+⚠⚠ Se lee por HTTPS, NO por una conexión a la base (2026-11-25). El ETL y la intranet
+viven en proyectos distintos de Railway y la base de producción de la intranet no tiene
+puerto público —ni se le abre uno para esto: ahí están los usuarios y los pagos—. La
+intranet expone lo vigente en `GET /api/v1/dashboards-cclave/export/<que>/`, de solo
+lectura, con un token que solo conocen los dos servicios. Dos variables:
 
-Tres guardas, porque el daño de equivocarse aquí es el tablero entero sin sell-out:
+    INTRANET_CCLAVE_API     la URL de la intranet (https://…, sin barra final)
+    INTRANET_CCLAVE_TOKEN   el mismo valor que `CCLAVE_EXPORT_TOKEN` en la intranet
+
+Sin las dos este módulo NO hace nada y lo dice: no es un error, es que el puente aún no
+se ha encendido.
+
+Cuatro guardas, porque el daño de equivocarse aquí es el tablero entero sin sell-out:
+
+0. Las ventas llegan en varios lotes. Si alguien aplica o revierte una carga entre el
+   primero y el último, la copia mezclaría dos fotos: cada lote trae la `version` del
+   conjunto y, si cambia a mitad de camino, se descarta la copia (se repite en el tick
+   siguiente). Lo mismo si la intranet no responde: `marts` conserva lo anterior.
 
 1. Si la intranet devuelve CERO filas de sell-out, no se toca `marts`.
 2. Si un retailer que hoy tiene sell-out en `marts` desaparece o pierde más de la mitad
@@ -36,12 +49,13 @@ Tres guardas, porque el daño de equivocarse aquí es el tablero entero sin sell
 3. Si nada cambió desde la última copia, no se recarga: así `_loaded_at` —que la MV de
    inventario publica como la fecha de la foto— no se mueve cada hora sin motivo.
 
-El contrato de las tres vistas está en la intranet:
-`apps/dashboards/migrations/0029_cuentas_clave_vistas_etl.py`.
+El contrato está en la intranet: `apps/dashboards/services/cclave/exportacion.py`
+(qué sale) y `docs/dashboards/cuentas-clave-cargas.md` (cómo se enciende).
 """
 import logging
 import os
 import sys
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 import psycopg2
@@ -56,7 +70,11 @@ except Exception:
     pass
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-ENV_URL = "INTRANET_CCLAVE_URL"
+ENV_API = "INTRANET_CCLAVE_API"
+ENV_TOKEN = "INTRANET_CCLAVE_TOKEN"
+#: Tope de lotes por tabla. 200 lotes de 20.000 son 4 millones de filas: si se llega ahí
+#: es que `siguiente` no avanza, y un bucle infinito contra la intranet es peor que abortar.
+MAX_LOTES = 200
 #: Caída de unidades de un retailer a partir de la cual se aborta (guarda 2).
 CAIDA_MAXIMA = 0.5
 
@@ -74,35 +92,94 @@ COLS_ORIGEN = ["CARGA_ID", "ARCHIVO_ORIGEN", "SUBIDO_EN"]
 
 # ── Leer la intranet ──────────────────────────────────────────────────────────
 
-def _consultar(conn, sql) -> pd.DataFrame:
-    with conn.cursor() as cur:
-        cur.execute(sql)
-        cols = [d[0] for d in cur.description]
-        return pd.DataFrame(cur.fetchall(), columns=cols)
+class LecturaIncompleta(RuntimeError):
+    """La intranet no dio una foto coherente. `marts` no se toca."""
+
+
+def _decimal(valor):
+    """El texto exacto que manda la intranet, a `Decimal`. `None` se queda `None`."""
+    if valor is None or valor == "":
+        return None
+    try:
+        return Decimal(str(valor))
+    except InvalidOperation as exc:
+        raise LecturaIncompleta(f"cantidad ilegible en la respuesta: {valor!r}") from exc
+
+
+def _pedir(sesion, base: str, que: str, desde_id: int) -> dict:
+    """Un lote. Cualquier cosa que no sea un 200 con JSON es una lectura incompleta."""
+    r = sesion.get(f"{base}/api/v1/dashboards-cclave/export/{que}/",
+                   params={"desde_id": desde_id}, timeout=120)
+    if r.status_code in (401, 403):
+        raise LecturaIncompleta(
+            f"la intranet rechazó el token ({r.status_code}). ¿{ENV_TOKEN} es el mismo "
+            "valor que CCLAVE_EXPORT_TOKEN en el servicio web de la intranet?")
+    if r.status_code != 200:
+        raise LecturaIncompleta(f"{que}: la intranet respondió {r.status_code}")
+    try:
+        return r.json()
+    except ValueError as exc:
+        # Un 200 con HTML es el SPA de la intranet: la ruta no existe en ese despliegue.
+        raise LecturaIncompleta(
+            f"{que}: la respuesta no es JSON. ¿La intranet ya tiene desplegado el "
+            "endpoint de exportación?") from exc
+
+
+def _leer_tabla(sesion, base: str, que: str) -> tuple[pd.DataFrame, set]:
+    """Todos los lotes de una tabla, y el conjunto de versiones que se vieron."""
+    filas, versiones, columnas, desde = [], set(), None, 0
+    for _ in range(MAX_LOTES):
+        lote = _pedir(sesion, base, que, desde)
+        columnas = lote["columnas"]
+        versiones.add(lote["version"])
+        filas.extend(lote["filas"])
+        desde = lote["siguiente"]
+        if desde is None:
+            return pd.DataFrame(filas, columns=columnas), versiones
+    raise LecturaIncompleta(f"{que}: más de {MAX_LOTES} lotes; la paginación no avanza")
 
 
 def leer_intranet() -> dict | None:
-    """Las tres vistas, como DataFrames. `None` si el puente no está configurado."""
-    url = os.getenv(ENV_URL)
-    if not url:
+    """
+    Lo vigente de la intranet, como DataFrames. `None` si el puente no está configurado.
+
+    Lanza `LecturaIncompleta` si la intranet no responde, rechaza el token o cambió
+    mientras se leía. Quien llama NO debe tocar `marts` en ese caso.
+    """
+    base = (os.getenv(ENV_API) or "").strip().rstrip("/")
+    token = (os.getenv(ENV_TOKEN) or "").strip()
+    if not base or not token:
         return None
-    # `default_transaction_read_only` es cinturón y tirantes: el rol ya no puede escribir.
-    conn = psycopg2.connect(url, connect_timeout=15,
-                            options="-c default_transaction_read_only=on "
-                                    "-c statement_timeout=120000")
+    if not base.startswith("https://"):
+        # El token viaja en una cabecera: por http iría en claro.
+        raise LecturaIncompleta(f"{ENV_API} tiene que empezar por https://")
+
+    import requests          # perezoso: sin el puente encendido no hace falta
+
+    sesion = requests.Session()
+    sesion.headers.update({"Authorization": f"Bearer {token}",
+                           "Accept": "application/json",
+                           "User-Agent": "etl-cuentas-clave"})
     try:
-        return {
-            "retailers": _consultar(
-                conn, "SELECT cliente, tercero_id, pais FROM cclave_export_retailers"),
-            "ventas": _consultar(
-                conn, "SELECT cliente, fecha, codigo, nombre_tienda, ciudad, canal_venta, "
-                      "unidades, carga_id, archivo, cargado_en FROM cclave_export_ventas"),
-            "inventario": _consultar(
-                conn, "SELECT cliente, codigo, cod_cliente, nombre_tienda, inventario, "
-                      "maximo, carga_id, archivo, cargado_en FROM cclave_export_inventario"),
-        }
+        datos, versiones = {}, set()
+        for que in ("retailers", "ventas", "inventario"):
+            datos[que], vistas = _leer_tabla(sesion, base, que)
+            versiones |= vistas
+    except requests.RequestException as exc:
+        # ⚠ Solo el TIPO: el mensaje de requests puede llevar la URL con parámetros.
+        raise LecturaIncompleta(f"no se pudo leer la intranet ({type(exc).__name__})") from exc
     finally:
-        conn.close()
+        sesion.close()
+
+    if len(versiones) != 1:
+        raise LecturaIncompleta(
+            "alguien aplicó o revirtió una carga mientras se leía; la copia mezclaría "
+            "dos fotos. Se repite en el siguiente tick.")
+
+    datos["ventas"]["unidades"] = datos["ventas"]["unidades"].map(_decimal)
+    for col in ("inventario", "maximo"):
+        datos["inventario"][col] = datos["inventario"][col].map(_decimal)
+    return datos
 
 
 # ── Darle la forma de las tablas de marts ─────────────────────────────────────
@@ -269,10 +346,14 @@ def cargar(forzar: bool = False, refrescar_mv: bool = True) -> bool:
 
     `refrescar_mv=False` cuando lo llama `run_dw.py`, que refresca todas las MV después.
     """
-    datos = leer_intranet()
+    try:
+        datos = leer_intranet()
+    except LecturaIncompleta as exc:
+        logging.error(f"cuentas clave: {exc}. No se toca marts.")
+        return False
     if datos is None:
-        logging.info(f"cuentas clave: {ENV_URL} no está definida; el puente con la intranet "
-                     "no está encendido y no se toca nada.")
+        logging.info(f"cuentas clave: faltan {ENV_API} y/o {ENV_TOKEN}; el puente con la "
+                     "intranet no está encendido y no se toca nada.")
         return True
 
     ventas = construir_ventas(datos["ventas"])
@@ -346,9 +427,12 @@ def main() -> None:
     if cmd == "cargar":
         sys.exit(0 if cargar(forzar="--forzar" in sys.argv) else 1)
     if cmd == "comparar":
-        datos = leer_intranet()
+        try:
+            datos = leer_intranet()
+        except LecturaIncompleta as exc:
+            sys.exit(f"No se pudo leer la intranet: {exc}")
         if datos is None:
-            sys.exit(f"{ENV_URL} no está definida.")
+            sys.exit(f"Faltan {ENV_API} y/o {ENV_TOKEN}.")
         _imprimir(comparar(construir_ventas(datos["ventas"]), DBLoader()))
         return
     sys.exit(__doc__)

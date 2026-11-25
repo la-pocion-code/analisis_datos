@@ -22,8 +22,12 @@
 >   `bi_cuentas_clave_ventas` la `fecha` de lo anterior al corte es el día 1 del mes.
 > - `cargar_cuentas_clave.py` quedó **bloqueado** para `cargar`, `inventarios` y `tiendas`.
 >
-> **Variable nueva**: `INTRANET_CCLAVE_URL` (rol `etl_cclave_ro` de la base de la intranet, que solo
-> ve las vistas `cclave_export_*`). Sin ella el módulo no hace nada y lo dice en el log.
+> **Variables nuevas** (2026-11-25): `INTRANET_CCLAVE_API` (la URL https de la intranet) e
+> `INTRANET_CCLAVE_TOKEN` (el mismo valor que `CCLAVE_EXPORT_TOKEN` en su servicio `web`). Sin las
+> dos el módulo no hace nada y lo dice en el log. ⚠ El primer diseño era un rol de solo lectura
+> (`etl_cclave_ro`) sobre la base de la intranet y **no se pudo**: ese Postgres no tiene puerto
+> público y el ETL vive en otro proyecto de Railway. Se lee por HTTPS el endpoint
+> `/api/v1/dashboards-cclave/export/`, que solo expone lo vigente de cuentas clave.
 >
 > **Conocido**: `foto_at` de `mv_cclave_inventario` es `_loaded_at`, o sea la hora de la copia y la
 > misma para todos los retailers. Publicar la fecha de subida de cada foto exige cambiar la MV

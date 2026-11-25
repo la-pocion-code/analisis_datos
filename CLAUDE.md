@@ -43,10 +43,14 @@ Documentación extendida y roadmap del DW: `docs/ARQUITECTURA_DW.md`.
   inventario de los retailers ya no se dejan en Drive: se suben en la intranet (Tableros -> Cargas de
   cuentas clave) y este módulo copia lo VIGENTE a `marts.bi_cuentas_clave_ventas/bi_inventario_cclave/
   bi_tiendas_cclave` (y hace upsert de `bi_cclave_cliente`). Lo llama `run_dw.py` en el tick `:00`,
-  antes del refresco de las MV; a mano: `comparar` (solo mira) y `cargar`. Lee tres vistas
-  `cclave_export_*` con un rol de solo lectura (`INTRANET_CCLAVE_URL`); sin la variable no hace nada.
-  ⚠ Tres guardas: cero filas, un retailer que pierde más de la mitad de sus unidades (se salta con
-  `--forzar`) y «sin cambios» (no recarga, para no mover `_loaded_at`). Ver `docs/cuentas_clave_migracion.md`.
+  antes del refresco de las MV; a mano: `comparar` (solo mira) y `cargar`. Lee **por HTTPS** el
+  endpoint `…/api/v1/dashboards-cclave/export/` de la intranet con un token (`INTRANET_CCLAVE_API` +
+  `INTRANET_CCLAVE_TOKEN`); sin las dos no hace nada. ⚠ No es una conexión a la base: la de la intranet
+  no tiene puerto público y vive en otro proyecto de Railway. ⚠ Cuatro guardas: lectura incoherente
+  (token rechazado, respuesta que no es JSON o una carga aplicada a mitad de lectura), cero filas, un
+  retailer que pierde más de la mitad de sus unidades (se salta con `--forzar`) y «sin cambios» (no
+  recarga, para no mover `_loaded_at`). Tests: `python -m unittest tests.test_cclave_intranet`.
+  Ver `docs/cuentas_clave_migracion.md`.
 - `cargar_cuentas_clave.py` — el cargador ANTERIOR, desde Drive. ⚠⚠ **BLOQUEADO desde el 2026-11-23**:
   reemplaza la tabla entera con lo que haya en Drive, y para LASKIN, Locatel, Novaventa y Pasteur los
   Excel del histórico ya no están allí. Sus comandos de solo lectura siguen funcionando.
