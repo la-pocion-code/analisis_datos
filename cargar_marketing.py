@@ -83,15 +83,19 @@ URL_TRM = "https://www.datos.gov.co/resource/32sa-8pi3.csv"
 
 # ── Utilidades ────────────────────────────────────────────────────────────────
 
-def _ventana(desde: str | None) -> tuple[date, date]:
+def _ventana(desde: str | None, hasta: str | None = None) -> tuple[date, date]:
     """
     Rango a cargar. Termina AYER: el dia en curso llega incompleto de las cuatro
     fuentes y contamina el promedio.
+
+    `hasta` solo sirve para ACORTAR (la carga historica por tramos): nunca pasa de
+    ayer, se pida lo que se pida.
     """
-    hasta = date.today() - timedelta(days=1)
+    ayer = date.today() - timedelta(days=1)
+    fin = min(date.fromisoformat(hasta), ayer) if hasta else ayer
     if desde:
-        return date.fromisoformat(desde), hasta
-    return hasta - timedelta(days=DIAS_VENTANA - 1), hasta
+        return date.fromisoformat(desde), fin
+    return fin - timedelta(days=DIAS_VENTANA - 1), fin
 
 
 def _config(loader) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -537,6 +541,13 @@ def _shopify_url(dominio: str) -> str:
 #: caducar. El proceso muere en cada tick, asi que en la practica es uno por tienda.
 SHOPIFY_TOKEN_MARGEN_S = 300
 _SHOPIFY_TOKENS: dict = {}
+#: Los scopes que la TIENDA concedio en el canje, por la misma clave que el token.
+#: Solo se usa para saber si hay `read_all_orders` (ver `_shopify_ve_toda_la_historia`).
+_SHOPIFY_SCOPES: dict = {}
+
+#: Sin `read_all_orders` Shopify solo devuelve los pedidos de los ultimos 60 dias, y
+#: lo hace SIN error. Se deja margen: el corte es por instante, no por dia.
+SHOPIFY_DIAS_SIN_HISTORIA = 58
 
 
 class CredencialShopify:
@@ -623,9 +634,25 @@ def _shopify_token(sesion, dominio: str, cred: CredencialShopify, etiqueta: str)
 
     vida = datos.get("expires_in") or 86399
     _SHOPIFY_TOKENS[clave] = (token, _time.monotonic() + float(vida))
+    _SHOPIFY_SCOPES[clave] = concedidos
     logging.info("  %s: token canjeado (client credentials, %s s de vida).",
                  etiqueta, int(float(vida)))
     return token
+
+
+def _shopify_ve_toda_la_historia(dominio: str, cred: CredencialShopify) -> bool:
+    """
+    ¿Esta credencial puede leer pedidos de hace mas de 60 dias?
+
+    Solo se puede AFIRMAR con una credencial canjeada, porque el canje devuelve los
+    scopes concedidos. Con un token fijo no hay forma de saberlo sin otra llamada,
+    y en la duda se responde que no: la consecuencia es no rellenar con ceros un
+    tramo viejo, que es el lado seguro (ver `_shopify_rellenar_ceros`).
+    """
+    if not cred.canjeable:
+        return False
+    return "read_all_orders" in _SHOPIFY_SCOPES.get(
+        (_shopify_host(dominio), cred.client_id), set())
 
 
 def _shopify_pedir(sesion, dominio: str, token: str, consulta: str,
@@ -819,7 +846,63 @@ def _shopify_pedidos(sesion, dominio, token, filtro, etiqueta) -> tuple[list, bo
             raise ErrorShopify(f"{etiqueta}: `hasNextPage` es true y no hay cursor.")
 
 
-def _shopify_a_dias(nodos: list, pais, etiqueta: str) -> tuple[list, int]:
+def _shopify_moneda(nodos: list, moneda_tienda: str | None, etiqueta: str) -> str | None:
+    """
+    La moneda en la que vienen los importes, comprobada pedido a pedido.
+
+    ⚠⚠ **La moneda de la tienda NO es siempre la de reporte del pais.** El
+    2026-12-02, en la primera carga real, la tienda de Rep. Dominicana resulto
+    vender en DOP y el catalogo la reporta en USD: se publicaron 17.557 pesos como
+    17.557 dolares (ROAS 90, ticket 2.529). Nada fallo, porque esta funcion no
+    existia y el importe se etiquetaba con `moneda_reporte`. Ahora la moneda viaja
+    con la fila y la convierte la MV, igual que el gasto.
+
+    `shopMoney` es por definicion la moneda de la tienda, asi que un pedido en otra
+    es una respuesta que no entendemos: se aborta la tienda en vez de sumar peras
+    con manzanas.
+    """
+    vistas = {(((n.get("currentSubtotalPriceSet") or {}).get("shopMoney") or {})
+               .get("currencyCode")) for n in nodos if not n.get("cancelledAt")}
+    vistas.discard(None)
+    if moneda_tienda:
+        vistas.add(moneda_tienda)
+    if len(vistas) > 1:
+        raise ErrorShopify(
+            f"{etiqueta}: los importes vienen en mas de una moneda "
+            f"({', '.join(sorted(vistas))}). No se suman monedas distintas.")
+    return next(iter(vistas), None)
+
+
+def _shopify_rellenar_ceros(filas: list, pais, moneda, desde: date, hasta: date,
+                            toda_la_historia: bool, hoy: date | None = None) -> list:
+    """
+    Un registro en CERO por cada dia de la ventana en el que la tienda no vendio.
+
+    ⚠⚠ **Sin esto, «dia sin fila» significaba dos cosas a la vez**: «no se ha
+    cargado» y «se cargo y no hubo pedidos». La intranet cuenta los dias con fila
+    para el ritmo y la proyeccion, asi que una tienda pequena (Rep. Dominicana: 3
+    dias con pedidos de 7) proyectaba el mes dividiendo entre 3 en vez de entre 7.
+    Con el cero explicito, «dia con dato» pasa a ser «dia cargado».
+
+    ⚠⚠ **Y el cero solo se escribe donde se puede afirmar.** Sin `read_all_orders`
+    Shopify devuelve vacio todo lo anterior a ~60 dias SIN error: rellenar ahi
+    seria fabricar meses enteros de «no se vendio nada». Esos dias se dejan sin
+    fila, que es la verdad: no se sabe.
+    """
+    hoy = hoy or date.today()
+    corte = hoy - timedelta(days=SHOPIFY_DIAS_SIN_HISTORIA)
+    con_fila = {f["fecha"] for f in filas}
+    nuevas, d = [], desde
+    while d <= hasta:
+        if d not in con_fila and (toda_la_historia or d >= corte):
+            nuevas.append({"fecha": d, "pais": pais["pais"], "venta_neta": 0.0,
+                           "impuestos": 0.0, "pedidos": 0, "moneda": moneda})
+        d += timedelta(days=1)
+    return sorted(filas + nuevas, key=lambda f: f["fecha"])
+
+
+def _shopify_a_dias(nodos: list, pais, etiqueta: str,
+                    moneda: str | None = None) -> tuple[list, int]:
     """
     Agrega los pedidos a un registro por dia LOCAL de la tienda.
 
@@ -830,6 +913,8 @@ def _shopify_a_dias(nodos: list, pais, etiqueta: str) -> tuple[list, int]:
     viene descontado en los campos `current*`. Se devuelve su numero para poder
     decirlo en el log: una tienda con muchas cancelaciones explica una caida que
     de otro modo parece un fallo de carga.
+
+    `moneda` es la de la tienda (ver `_shopify_moneda`) y viaja en cada fila.
     """
     from zoneinfo import ZoneInfo
 
@@ -856,7 +941,8 @@ def _shopify_a_dias(nodos: list, pais, etiqueta: str) -> tuple[list, int]:
         acc["impuestos"] += impuesto or 0.0
         acc["pedidos"] += 1
 
-    filas = [{"fecha": d, "pais": pais["pais"], **v} for d, v in sorted(por_dia.items())]
+    filas = [{"fecha": d, "pais": pais["pais"], **v, "moneda": moneda}
+             for d, v in sorted(por_dia.items())]
     return filas, cancelados
 
 
@@ -872,8 +958,9 @@ def _shopify_traer(paises: pd.DataFrame, desde: date, hasta: date) -> list:
     """
     Los pedidos de la ventana de TODAS las tiendas, con la politica de errores.
 
-    Devuelve `[(pais, nodos, con_journey), ...]`, o `[]` si no hay nada
-    configurado todavia (que es el estado de hoy y no es un fallo).
+    Devuelve `[(pais, nodos, con_journey, info), ...]`, o `[]` si no hay nada
+    configurado todavia (que no es un fallo). `info` lleva la `moneda` de la
+    tienda y si la credencial ve `toda_la_historia` (mas de 60 dias).
 
     ⚠⚠ **Que sobren tokens no pasa nada; que falte UNO, si.** Si el catalogo tiene
     seis paises activos y solo cinco tienen credencial, esto LEVANTA en vez de
@@ -927,18 +1014,24 @@ def _shopify_traer(paises: pd.DataFrame, desde: date, hasta: date) -> list:
             # Va DENTRO del try: un canje fallido de una tienda es un error de esa
             # tienda, y la politica de abajo aborta la fuente entera.
             token = _shopify_token(sesion, dominio, cred, etiqueta)
-            _shopify_cotejar(
-                _shopify_pedir(sesion, dominio, token, Q_SHOPIFY_TIENDA, {},
-                               etiqueta),
-                pais, etiqueta)
+            tienda = _shopify_pedir(sesion, dominio, token, Q_SHOPIFY_TIENDA, {},
+                                    etiqueta)
+            _shopify_cotejar(tienda, pais, etiqueta)
             nodos, con_journey = _shopify_pedidos(
                 sesion, dominio, token, _shopify_filtro(pais, desde, hasta),
                 etiqueta)
+            # Va dentro del try: una moneda mezclada es un fallo de ESA tienda y
+            # aborta la fuente, igual que un canje fallido.
+            info = {
+                "moneda": _shopify_moneda(
+                    nodos, (tienda.get("shop") or {}).get("currencyCode"), etiqueta),
+                "toda_la_historia": _shopify_ve_toda_la_historia(dominio, cred),
+            }
         except ErrorShopify as exc:
             logging.error("  [ERROR] %s: %s", etiqueta, exc)
             errores.append(f"{etiqueta}: {exc}")
             continue
-        traidas.append((pais, nodos, con_journey))
+        traidas.append((pais, nodos, con_journey, info))
 
     if errores:
         raise ErrorShopify(
@@ -946,7 +1039,7 @@ def _shopify_traer(paises: pd.DataFrame, desde: date, hasta: date) -> list:
             f"entera para no escribir un total incompleto con pinta de completo: "
             f"{'; '.join(errores[:3])}")
 
-    sin_journey = [p["pais"] for p, _, cj in traidas if not cj]
+    sin_journey = [p["pais"] for p, _, cj, _ in traidas if not cj]
     if sin_journey:
         logging.warning("  [aviso] sin atribucion por referrer en: %s",
                         ", ".join(sin_journey))
@@ -983,33 +1076,44 @@ def web_shopify(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
         return pd.DataFrame()
 
     filas = []
-    for pais, nodos, _ in traidas:
+    for pais, nodos, _, info in traidas:
         etiqueta = f"{pais['pais']}/Shopify"
-        nuevas, cancelados = _shopify_a_dias(nodos, pais, etiqueta)
+        moneda = info.get("moneda")
+        con_pedidos, cancelados = _shopify_a_dias(nodos, pais, etiqueta, moneda)
+        nuevas = _shopify_rellenar_ceros(con_pedidos, pais, moneda, desde, hasta,
+                                         info.get("toda_la_historia", False))
         filas.extend(nuevas)
 
-        total = sum(f["venta_neta"] for f in nuevas)
-        pedidos = sum(f["pedidos"] for f in nuevas)
-        rango = f"{nuevas[0]['fecha']}..{nuevas[-1]['fecha']}" if nuevas else "-"
-        logging.info("  %-12s %4d dias  %6d pedidos  %15.2f %s  [%s]",
-                     etiqueta, len(nuevas), pedidos, total,
-                     pais["moneda_reporte"], rango)
+        total = sum(f["venta_neta"] for f in con_pedidos)
+        pedidos = sum(f["pedidos"] for f in con_pedidos)
+        rango = (f"{con_pedidos[0]['fecha']}..{con_pedidos[-1]['fecha']}"
+                 if con_pedidos else "-")
+        # La moneda que se imprime es la REAL de la tienda, no la de reporte: es
+        # justo la diferencia que el 2026-12-02 nadie vio en este mismo renglon.
+        logging.info("  %-12s %4d dias con pedidos de %d cargados  %6d pedidos  "
+                     "%15.2f %s  [%s]", etiqueta, len(con_pedidos), len(nuevas),
+                     pedidos, total, moneda or "moneda?", rango)
+        if moneda and moneda != pais["moneda_reporte"]:
+            logging.info("      la tienda vende en %s y el pais reporta en %s: la "
+                         "convierte la MV con marts.bi_tasa_manual.",
+                         moneda, pais["moneda_reporte"])
         if cancelados:
             logging.info("      %d pedidos cancelados, no contados", cancelados)
-        if nuevas and nuevas[0]["fecha"] > desde:
-            logging.warning("      [aviso] %s: se pidio desde %s y el primer dia con "
-                            "pedidos es %s. Si el hueco es de ~60 dias, es que falta "
-                            "el scope `read_all_orders`.",
-                            etiqueta, desde, nuevas[0]["fecha"])
+        sin_fila = (hasta - desde).days + 1 - len(nuevas)
+        if sin_fila:
+            logging.warning("      [aviso] %s: %d dia(s) de %s..%s quedan SIN fila. "
+                            "Son anteriores a ~60 dias y la credencial no trae "
+                            "`read_all_orders`: no se puede afirmar que no hubo "
+                            "venta.", etiqueta, sin_fila, desde, hasta)
 
     if not filas:
-        logging.warning("  [aviso] Shopify: las tiendas respondieron bien y no hay "
-                        "ni un pedido en la ventana. Es un vacio legitimo.")
+        logging.warning("  [aviso] Shopify: no se pudo afirmar nada de la ventana "
+                        "(ni un pedido, y es anterior a lo que la credencial ve).")
         return pd.DataFrame()
 
     df = pd.DataFrame(filas)
     df["pedidos"] = df["pedidos"].astype(int)
-    return df[["fecha", "pais", "venta_neta", "impuestos", "pedidos"]]
+    return df[["fecha", "pais", "venta_neta", "impuestos", "pedidos", "moneda"]]
 
 
 def web_ga4(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
@@ -1111,8 +1215,12 @@ def _shopify_canal_pagado(visita: dict) -> str | None:
     return None
 
 
-def _shopify_a_canales(nodos: list, pais, con_journey: bool) -> list[dict]:
-    """Agrega los pedidos a `(fecha, pais, canal)` con `fuente='shopify_referrer'`."""
+def _shopify_a_canales(nodos: list, pais, con_journey: bool,
+                       moneda: str | None = None) -> list[dict]:
+    """Agrega los pedidos a `(fecha, pais, canal)` con `fuente='shopify_referrer'`.
+
+    `moneda` es la de la tienda: la venta atribuida viaja en la misma que la venta
+    total, o los dos ROAS dejarian de ser comparables al convertir solo uno."""
     if not con_journey:
         return []
 
@@ -1143,7 +1251,7 @@ def _shopify_a_canales(nodos: list, pais, con_journey: bool) -> list[dict]:
         acc["pedidos_atribuidos"] += 1
 
     return [{"fecha": d, "pais": pais["pais"], "canal": c,
-             "fuente": "shopify_referrer", **v}
+             "fuente": "shopify_referrer", **v, "moneda": moneda}
             for (d, c), v in sorted(acumulado.items())]
 
 
@@ -1171,8 +1279,8 @@ def atribucion(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
         return pd.DataFrame()
 
     filas = []
-    for pais, nodos, con_journey in traidas:
-        nuevas = _shopify_a_canales(nodos, pais, con_journey)
+    for pais, nodos, con_journey, info in traidas:
+        nuevas = _shopify_a_canales(nodos, pais, con_journey, info.get("moneda"))
         filas.extend(nuevas)
         if nuevas:
             por_canal = {}
@@ -1191,7 +1299,7 @@ def atribucion(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
     df = pd.DataFrame(filas)
     df["pedidos_atribuidos"] = df["pedidos_atribuidos"].astype(int)
     return df[["fecha", "pais", "canal", "fuente", "venta_atribuida",
-               "pedidos_atribuidos"]]
+               "pedidos_atribuidos", "moneda"]]
 
 
 # ── Orquestacion ──────────────────────────────────────────────────────────────
@@ -1214,9 +1322,9 @@ def _escribir(loader, df, tabla, pk, resumen, seco):
 
 def cargar(desde: str | None = None, solo_trm: bool = False,
            seco: bool = False, solo_gasto: bool = False,
-           solo_shopify: bool = False) -> list:
+           solo_shopify: bool = False, hasta: str | None = None) -> list:
     """Carga todo lo que se pueda. Devuelve el resumen para imprimir."""
-    d0, d1 = _ventana(desde)
+    d0, d1 = _ventana(desde, hasta)
     logging.info("Ventana: %s -> %s (el dia en curso NO se carga)", d0, d1)
 
     loader = DBLoader()
@@ -1287,9 +1395,96 @@ def cargar(desde: str | None = None, solo_trm: bool = False,
     return resumen
 
 
+# ── Carga historica de Shopify, por tramos ────────────────────────────────────
+
+#: Desde cuando tiene que haber venta web. Es el mismo arranque que el gasto
+#: publicitario: un mes con inversion y sin venta da un ROAS que no existe.
+HISTORIA_DESDE = date(2026, 1, 1)
+
+#: Clave en `marts.etl_control`. Su `ultimo_write` es el PRIMER dia ya cargado: la
+#: venta web esta completa de ese dia en adelante.
+MODELO_HISTORIA = "marketing_shopify_historia"
+
+
+def _tramo_historia(marca: date | None, hoy: date) -> tuple[date, date] | None:
+    """
+    El siguiente tramo que falta, hacia atras, o `None` si ya esta todo.
+
+    Un mes de calendario por corrida. Sin marca, se parte del arranque de la
+    ventana normal (`hoy - DIAS_VENTANA`), que es lo que `cargar()` ya mantiene.
+    """
+    if marca is None:
+        marca = hoy - timedelta(days=DIAS_VENTANA)
+    if marca <= HISTORIA_DESDE:
+        return None
+    hasta = marca - timedelta(days=1)
+    return max(HISTORIA_DESDE, hasta.replace(day=1)), hasta
+
+
+def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | None:
+    """
+    Carga UN tramo de la historia de Shopify que todavia falta, y avanza la marca.
+
+    ⚠⚠ **Existe porque la carga normal solo mira 7 dias.** El dia que se conecto
+    Shopify (2026-12-02) la hoja tenia la inversion desde enero y la venta de la
+    ultima semana: noviembre salia con 6 dias de venta contra 30 de inversion. Y el
+    `--desde` solo se puede lanzar entrando al contenedor.
+
+    Se llama desde `run_dw.py` en cada corrida completa. Cada vez carga un mes
+    hacia atras, SOLO Shopify (no vuelve a pedir el gasto a Supermetrics), y cuando
+    llega a `HISTORIA_DESDE` no hace nada mas: son unas 11 corridas y se apaga solo.
+
+    ⚠⚠ **La marca solo avanza si el tramo se ESCRIBIO.** Un tramo que falla, o que
+    vuelve vacio, se reintenta la hora siguiente. Vacio es justo lo que devuelve
+    Shopify, sin error, cuando falta `read_all_orders`: avanzar ahi marcaria como
+    cargados meses que nadie cargo.
+    """
+    loader = DBLoader()
+    paises, _ = _config(loader)
+    if paises.empty or not _shopify_credenciales(paises)[0]:
+        return None      # sin credenciales no hay nada que rellenar; `cargar()` ya avisa
+
+    df = loader.consultar(
+        "SELECT ultimo_write::date AS marca FROM marts.etl_control WHERE modelo = %s",
+        [MODELO_HISTORIA])
+    marca = None
+    if df is not None and not df.empty and not pd.isna(df["marca"].iloc[0]):
+        marca = pd.Timestamp(df["marca"].iloc[0]).date()
+
+    tramo = _tramo_historia(marca, hoy or date.today())
+    if tramo is None:
+        return None
+    desde, hasta = tramo
+    logging.info("Historia de Shopify: falta desde %s; se carga %s -> %s.",
+                 HISTORIA_DESDE, desde, hasta)
+
+    resumen = cargar(desde=desde.isoformat(), hasta=hasta.isoformat(),
+                     solo_shopify=True, seco=seco)
+    estado = {tabla: est for tabla, _, est in resumen}.get("bi_marketing_web_dia")
+    if estado != "OK":
+        logging.warning("  [aviso] historia de Shopify: el tramo %s -> %s NO se "
+                        "escribio (%s). La marca no avanza y se reintenta en la "
+                        "proxima corrida. Si se repite con «sin datos», falta el "
+                        "scope `read_all_orders` en las apps.", desde, hasta, estado)
+        return None
+
+    with loader.get_connection() as conn:
+        conn.cursor().execute(
+            "INSERT INTO marts.etl_control (modelo, ultimo_write, actualizado) "
+            "VALUES (%s, %s, now()) "
+            "ON CONFLICT (modelo) DO UPDATE "
+            "SET ultimo_write = EXCLUDED.ultimo_write, actualizado = now()",
+            (MODELO_HISTORIA, desde))
+        conn.commit()
+    logging.info("  historia de Shopify: cargado hasta %s%s.", desde,
+                 " — COMPLETA" if desde <= HISTORIA_DESDE else "")
+    return desde, hasta
+
+
 def main():
     ap = argparse.ArgumentParser(description="Carga los datos de la hoja de Marketing.")
     ap.add_argument("--desde", help="Fecha inicial AAAA-MM-DD (backfill).")
+    ap.add_argument("--hasta", help="Fecha final AAAA-MM-DD (nunca pasa de ayer).")
     ap.add_argument("--solo-trm", action="store_true",
                     help="Solo la tasa de cambio (no necesita credenciales).")
     ap.add_argument("--solo-gasto", action="store_true",
@@ -1303,7 +1498,8 @@ def main():
     args = ap.parse_args()
 
     resumen = cargar(desde=args.desde, solo_trm=args.solo_trm, seco=args.seco,
-                     solo_gasto=args.solo_gasto, solo_shopify=args.solo_shopify)
+                     solo_gasto=args.solo_gasto, solo_shopify=args.solo_shopify,
+                     hasta=args.hasta)
 
     print("\n" + "=" * 70)
     print(f"RESUMEN - marketing{'  (SECO)' if args.seco else ''}")

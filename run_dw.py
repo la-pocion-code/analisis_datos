@@ -131,6 +131,14 @@ def main(conn):
             cargar_marketing.cargar()
         except Exception:
             logging.exception("Fallo en la carga de marketing")
+        # La historia de Shopify que falte, un mes por corrida (se apaga sola al
+        # llegar a enero). En su propio try: que un tramo viejo falle no puede
+        # ocultar que la carga del dia SI entro.
+        try:
+            import cargar_marketing
+            cargar_marketing.rellenar_historia()
+        except Exception:
+            logging.exception("Fallo en la carga historica de Shopify")
 
     # 2c) CUENTAS CLAVE: lo que los KAM subieron en la intranet (sell-out e inventario
     #     de los retailers) se copia a `marts.bi_*`. Solo en el tick de cierre —las MV

@@ -270,10 +270,14 @@ CREATE TABLE IF NOT EXISTS marts.bi_marketing_gasto_dia (
 CREATE TABLE IF NOT EXISTS marts.bi_marketing_web_dia (
     fecha          DATE    NOT NULL,
     pais           TEXT    NOT NULL,
-    -- Shopify. La venta esta en la moneda de la tienda, que ES la del pais.
+    -- Shopify. ⚠⚠ La venta esta en la moneda de la TIENDA (`moneda`), que NO es
+    -- siempre la de reporte del pais: la tienda de Rep. Dominicana vende en DOP y
+    -- el pais reporta en USD (visto el 2026-12-02, con 17.557 pesos publicados
+    -- como dolares). La conversion la hace la MV; aqui no se toca.
     venta_neta     NUMERIC(18,4),
     impuestos      NUMERIC(18,4),
     pedidos        INTEGER,
+    moneda         TEXT,
     -- ⚠ GA4 y Search Console: ANULABLES, y NULL no es cero (trampa 2).
     sesiones       INTEGER,
     usuarios       INTEGER,
@@ -296,9 +300,50 @@ CREATE TABLE IF NOT EXISTS marts.bi_marketing_atribucion_dia (
     fuente             TEXT    NOT NULL,   -- 'ga4' | 'shopify_referrer'
     venta_atribuida    NUMERIC(18,4),
     pedidos_atribuidos INTEGER,
+    moneda             TEXT,               -- la de la tienda, igual que en web_dia
     cargado_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (fecha, pais, canal, fuente)
 );
+
+-- `CREATE TABLE IF NOT EXISTS` no anade columnas a una tabla que ya existe.
+-- ⚠ Esto va ANTES del push del loader: `upsert()` escribe todas las columnas del
+-- DataFrame, y sin la columna la carga entera falla.
+ALTER TABLE marts.bi_marketing_web_dia        ADD COLUMN IF NOT EXISTS moneda TEXT;
+ALTER TABLE marts.bi_marketing_atribucion_dia ADD COLUMN IF NOT EXISTS moneda TEXT;
+
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- bi_tasa_manual — tasas que NO tienen una serie oficial que cargar sola.
+--
+-- `bi_trm_dia` solo trae USD→COP (datos.gov.co). Para el peso dominicano no hay
+-- fuente automatica, asi que la tasa se escribe A MANO, con la fecha desde la que
+-- rige. La MV usa la vigente mas reciente hasta cada dia.
+--
+-- ⚠ Mismo sentido que `bi_trm_dia`: `tasa` = cuantas unidades de `moneda_destino`
+-- vale UNA de `moneda_origen`. Para el peso dominicano la fila es USD→DOP con la
+-- tasa «pesos por dolar» (del orden de 60), que es como la da cualquier banco.
+--
+-- ⚠⚠ SIN FILA NO HAY VENTA: la MV publica NULL, nunca el importe sin convertir.
+-- No se siembra ninguna tasa aqui a proposito — un numero puesto de memoria en un
+-- fichero se queda para siempre (el artefacto tenia la TRM cableada a 4.000).
+--
+--   INSERT INTO marts.bi_tasa_manual VALUES
+--     ('USD', 'DOP', DATE '2026-01-01', <pesos por dolar>, '<de donde sale>');
+-- ════════════════════════════════════════════════════════════════════════════
+CREATE TABLE IF NOT EXISTS marts.bi_tasa_manual (
+    moneda_origen   TEXT    NOT NULL,
+    moneda_destino  TEXT    NOT NULL,
+    vigente_desde   DATE    NOT NULL,
+    tasa            NUMERIC(18,6) NOT NULL CHECK (tasa > 0),
+    nota            TEXT,
+    PRIMARY KEY (moneda_origen, moneda_destino, vigente_desde)
+);
+
+COMMENT ON TABLE marts.bi_tasa_manual IS
+  'Tasas de cambio escritas a mano, con vigencia (la mas reciente hasta cada dia). '
+  'tasa = cuantas unidades de moneda_destino vale una de moneda_origen. La usa '
+  'mv_marketing_web_dia para llevar la venta de una tienda a la moneda de reporte '
+  'del pais cuando no coinciden (Rep. Dominicana: tienda en DOP, reporte en USD).';
 
 
 -- ════════════════════════════════════════════════════════════════════════════
@@ -377,8 +422,17 @@ COMMENT ON MATERIALIZED VIEW marts.mv_marketing_gasto_dia IS
 -- ════════════════════════════════════════════════════════════════════════════
 -- mv_marketing_web_dia — Shopify, GA4 y Search Console en un solo grano diario.
 --
--- Grano: fecha x pais. La venta ya viene en la moneda del pais (la tienda de
--- Shopify factura en la moneda local), asi que aqui no se convierte nada.
+-- Grano: fecha x pais.
+--
+-- ⚠⚠ LA VENTA SE CONVIERTE AQUI, igual que el gasto. Esta vista nacio suponiendo
+-- que «la tienda factura en la moneda del pais» y no es verdad en Rep. Dominicana
+-- (tienda en DOP, reporte en USD). `factor` es por lo que se multiplica el importe
+-- de la tienda para llevarlo a la moneda de reporte:
+--   · misma moneda                         → 1
+--   · hay tasa reporte→tienda en bi_tasa_manual → 1 / tasa
+--   · moneda desconocida o sin tasa        → NULL, y la venta sale NULL.
+-- Nunca el importe sin convertir: un peso contado como un dolar no se nota y da
+-- un ROAS de 90. Se publican `moneda_nativa` y `tasa_usada` para poder auditarlo.
 --
 -- ⚠ Las cinco columnas de GA4/GSC pasan TAL CUAL, con sus NULL (trampa 2). No
 -- hay `COALESCE(...,0)` en esta vista y no debe haberlo nunca.
@@ -389,21 +443,38 @@ CREATE MATERIALIZED VIEW marts.mv_marketing_web_dia AS
 SELECT
     w.fecha,
     w.pais,
-    w.venta_neta,
-    w.impuestos,
-    -- La «facturacion real» del artefacto: venta neta + impuestos. Si falta
-    -- cualquiera de las dos partes es NULL, no una suma a medias.
+    w.venta_neta * f.factor                                   AS venta_neta,
+    w.impuestos  * f.factor                                   AS impuestos,
+    -- La «facturacion real» del artefacto: venta neta + impuestos. Solo es NULL
+    -- si faltan LAS DOS partes (o si no se pudo convertir).
     CASE WHEN w.venta_neta IS NULL AND w.impuestos IS NULL THEN NULL
-         ELSE COALESCE(w.venta_neta, 0) + COALESCE(w.impuestos, 0) END AS venta,
+         ELSE (COALESCE(w.venta_neta, 0) + COALESCE(w.impuestos, 0)) * f.factor
+    END                                                       AS venta,
     w.pedidos,
     w.sesiones,
     w.usuarios,
     w.impresiones,
     w.clics,
     w.posicion_media,
-    p.moneda_reporte
+    p.moneda_reporte,
+    w.moneda                                                  AS moneda_nativa,
+    -- La tasa que se aplico. NULL cuando no hizo falta convertir.
+    CASE WHEN w.moneda = p.moneda_reporte THEN NULL ELSE t.tasa END AS tasa_usada
 FROM marts.bi_marketing_web_dia w
-JOIN marts.bi_marketing_pais p ON p.pais = w.pais;
+JOIN marts.bi_marketing_pais p ON p.pais = w.pais
+LEFT JOIN LATERAL (
+    SELECT tm.tasa
+    FROM marts.bi_tasa_manual tm
+    WHERE tm.moneda_origen = p.moneda_reporte AND tm.moneda_destino = w.moneda
+      AND tm.vigente_desde <= w.fecha
+    ORDER BY tm.vigente_desde DESC
+    LIMIT 1
+) t ON TRUE
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN w.moneda = p.moneda_reporte THEN 1::numeric
+                WHEN t.tasa > 0                  THEN 1 / t.tasa
+           END AS factor
+) f;
 
 CREATE UNIQUE INDEX ux_mv_marketing_web_dia
     ON marts.mv_marketing_web_dia (fecha, pais);
@@ -430,9 +501,25 @@ SELECT
     a.pais,
     COALESCE(NULLIF(btrim(a.canal), ''), '(sin canal)') AS canal,
     a.fuente,
-    a.venta_atribuida,
+    -- Misma conversion que `venta` en mv_marketing_web_dia: si solo se convirtiera
+    -- una de las dos, el ROAS last-click y el del Resumen no serian comparables.
+    a.venta_atribuida * f.factor                        AS venta_atribuida,
     a.pedidos_atribuidos
-FROM marts.bi_marketing_atribucion_dia a;
+FROM marts.bi_marketing_atribucion_dia a
+JOIN marts.bi_marketing_pais p ON p.pais = a.pais
+LEFT JOIN LATERAL (
+    SELECT tm.tasa
+    FROM marts.bi_tasa_manual tm
+    WHERE tm.moneda_origen = p.moneda_reporte AND tm.moneda_destino = a.moneda
+      AND tm.vigente_desde <= a.fecha
+    ORDER BY tm.vigente_desde DESC
+    LIMIT 1
+) t ON TRUE
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN a.moneda = p.moneda_reporte THEN 1::numeric
+                WHEN t.tasa > 0                  THEN 1 / t.tasa
+           END AS factor
+) f;
 
 CREATE UNIQUE INDEX ux_mv_marketing_atribucion_dia
     ON marts.mv_marketing_atribucion_dia (fecha, pais, canal, fuente);
