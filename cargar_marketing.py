@@ -1457,51 +1457,204 @@ def web_shopify(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
     return df[["fecha", "pais", "venta_neta", "impuestos", "pedidos", "moneda"]]
 
 
+class ErrorGoogle(RuntimeError):
+    """Fallo de GA4 o de Search Console, distinto de «ese dia no hubo visitas»."""
+
+
+#: Los dos permisos, de solo lectura. Una misma cuenta de servicio sirve para los dos.
+GOOGLE_SCOPE_GA4 = "https://www.googleapis.com/auth/analytics.readonly"
+GOOGLE_SCOPE_GSC = "https://www.googleapis.com/auth/webmasters.readonly"
+
+
+def _google_credencial() -> str | None:
+    """El JSON de la cuenta de servicio. Una sola credencial vale para las dos APIs."""
+    return os.getenv("GA4_CREDENTIALS_JSON") or os.getenv("GSC_CREDENTIALS_JSON")
+
+
+def _google_credencial_usable() -> bool:
+    """¿La credencial es el JSON de una cuenta de servicio, y no una ruta u otra cosa?"""
+    import json
+
+    try:
+        info = json.loads((_google_credencial() or "").strip())
+    except ValueError:
+        return False
+    return isinstance(info, dict) and bool(info.get("client_email"))
+
+
+def _google_sesion(scope: str):
+    """
+    Una sesion HTTP autenticada con la cuenta de servicio.
+
+    ⚠⚠ La variable lleva el JSON ENTERO, no una ruta. En Railway estuvo meses con
+    `./secrets/ga4-service-account.json` —un fichero que no existe en el
+    contenedor— y eso no daba ningun error porque el conector no estaba escrito.
+    Ahora se dice con esas palabras.
+    """
+    import json
+
+    crudo = (_google_credencial() or "").strip()
+    try:
+        info = json.loads(crudo)
+    except ValueError:
+        raise ErrorGoogle(
+            "la credencial de Google no es JSON. Tiene que ser el contenido ENTERO "
+            "del fichero de la cuenta de servicio, no su ruta.") from None
+    from google.auth.transport.requests import AuthorizedSession
+    from google.oauth2 import service_account
+
+    return AuthorizedSession(
+        service_account.Credentials.from_service_account_info(info, scopes=[scope]))
+
+
+def _google_id(pais, columna: str, variable: str) -> str | None:
+    """
+    El identificador de un pais: el del catalogo, y si esta vacio, el de la variable
+    de entorno `{variable}_{PAIS}`.
+
+    El catalogo manda. La variable existe porque `GA4_PROPERTY_ID_*` y
+    `GSC_SITE_URL_*` llevaban meses puestas en Railway sin que nadie las leyera: el
+    codigo solo miraba la tabla, que se sembro con NULL.
+    """
+    valor = _dato(pais.get(columna))
+    if valor is None:
+        valor = _dato(os.getenv(f"{variable}_{pais['pais']}"))
+    return str(valor).strip() if valor is not None else None
+
+
+def _google_pedir(sesion, url: str, cuerpo: dict, etiqueta: str) -> dict:
+    r = sesion.post(url, json=cuerpo, timeout=120)
+    if r.status_code >= 400:
+        # 403 = la cuenta de servicio no tiene acceso a esa propiedad o sitio;
+        # el cuerpo lo dice y sin el no hay forma de saber a cual.
+        raise ErrorGoogle(f"{etiqueta}: HTTP {r.status_code} - {(r.text or '')[:300]}")
+    try:
+        return r.json()
+    except ValueError:
+        raise ErrorGoogle(f"{etiqueta}: la respuesta no es JSON") from None
+
+
+def _google_por_pais(paises, columna, variable, nombre, traer) -> pd.DataFrame:
+    """
+    Recorre los paises que tienen identificador y junta sus filas.
+
+    ⚠ Un pais que falla NO tumba a los demas, al reves que Shopify: aqui un pais sin
+    dato deja sus columnas en NULL, que la hoja ya sabe leer como «la fuente no lo
+    entrega». Pero si fallan TODOS se levanta, porque eso es la credencial.
+    """
+    filas, errores, pedidos = [], [], 0
+    for _, p in paises.iterrows():
+        ident = _google_id(p, columna, variable)
+        if not ident:
+            continue
+        pedidos += 1
+        etiqueta = f"{p['pais']}/{nombre}"
+        try:
+            nuevas = traer(p, ident, etiqueta)
+        except ErrorGoogle as exc:
+            logging.error("  [ERROR] %s", exc)
+            errores.append(str(exc))
+            continue
+        filas.extend(nuevas)
+        logging.info("  %-12s %4d dias", etiqueta, len(nuevas))
+    if errores and len(errores) == pedidos:
+        raise ErrorGoogle(f"{nombre}: fallaron los {pedidos} paises. Primer motivo "
+                          f"-> {errores[0]}")
+    return pd.DataFrame(filas)
+
+
 def web_ga4(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
     """
     Sesiones y usuarios por dia, via la Data API de GA4.
 
-    ⚠ SIN PROBAR: requiere `GA4_CREDENTIALS_JSON` y `ga4_property_id` en
-    `bi_marketing_pais` (hoy NULL en los tres paises).
+    Requiere la credencial y, por pais, `ga4_property_id` en `bi_marketing_pais` o
+    `GA4_PROPERTY_ID_{PAIS}` en el entorno (ver `_google_id`).
 
     ⚠ Lo que no haya recogido GA4 antes de que se concediera el acceso al service
     account NO EXISTE y no se puede reconstruir. Esos dias tienen que quedar en
     NULL, jamas en 0: la hoja distingue «no hubo visitas» de «no tenemos el dato»,
     y el artefacto de Cowork mostraba «0 sesiones sobre una meta de 18.000» —
-    semaforo rojo permanente sobre un dato inexistente.
+    semaforo rojo permanente sobre un dato inexistente. Por eso aqui NO se rellenan
+    con cero los dias que GA4 no devuelve.
+
+    ⚠ El dia es el de la zona horaria de la PROPIEDAD de GA4, que deberia ser la de
+    la tienda. Si no lo es, las sesiones de madrugada caen en el dia vecino.
     """
-    faltan = _falta("GA4_CREDENTIALS_JSON")
-    sin_propiedad = paises[paises["ga4_property_id"].isna()]["pais"].tolist() \
-        if not paises.empty else []
-    if faltan or len(sin_propiedad) == len(paises):
+    con_id = [] if paises.empty else [
+        p["pais"] for _, p in paises.iterrows()
+        if _google_id(p, "ga4_property_id", "GA4_PROPERTY_ID")]
+    if not _google_credencial() or not con_id:
         logging.warning(
             "  [aviso] GA4: %s. Las sesiones quedaran en NULL (que NO es cero).",
-            f"falta {', '.join(faltan)}" if faltan
-            else f"sin ga4_property_id en {', '.join(sin_propiedad)}")
+            "falta GA4_CREDENTIALS_JSON" if not _google_credencial()
+            else "ningun pais tiene ga4_property_id ni GA4_PROPERTY_ID_<PAIS>")
         return pd.DataFrame()
-    logging.warning("  [aviso] GA4: conector sin implementar.")
-    return pd.DataFrame()
+
+    sesion = _google_sesion(GOOGLE_SCOPE_GA4)
+
+    def traer(pais, propiedad, etiqueta):
+        datos = _google_pedir(
+            sesion,
+            f"https://analyticsdata.googleapis.com/v1beta/properties/{propiedad}:runReport",
+            {"dateRanges": [{"startDate": desde.isoformat(),
+                             "endDate": hasta.isoformat()}],
+             "dimensions": [{"name": "date"}],
+             "metrics": [{"name": "sessions"}, {"name": "totalUsers"}],
+             "limit": 100000},
+            etiqueta)
+        filas = []
+        for r in datos.get("rows") or []:
+            dia = pd.to_datetime(r["dimensionValues"][0]["value"], format="%Y%m%d").date()
+            sesiones, usuarios = (_num(m.get("value")) for m in r["metricValues"][:2])
+            filas.append({"fecha": dia, "pais": pais["pais"],
+                          "sesiones": None if sesiones is None else int(sesiones),
+                          "usuarios": None if usuarios is None else int(usuarios)})
+        return filas
+
+    return _google_por_pais(paises, "ga4_property_id", "GA4_PROPERTY_ID", "GA4", traer)
 
 
 def web_search_console(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
     """
-    Impresiones, clics y posicion media, via la API de Search Console.
+    Impresiones, clics y posicion media por dia, via la API de Search Console.
 
-    ⚠ SIN PROBAR: requiere credenciales y `gsc_site_url` en `bi_marketing_pais`.
-    ⚠ Search Console entrega con 2-3 dias de retraso: los dias mas recientes de
-    la ventana pueden venir vacios, y eso es NULL, no cero.
+    Requiere la credencial y, por pais, `gsc_site_url` en `bi_marketing_pais` o
+    `GSC_SITE_URL_{PAIS}` en el entorno.
+
+    ⚠ Search Console entrega con 2-3 dias de retraso: los dias mas recientes de la
+    ventana vienen sin fila, y eso es NULL, no cero. Entran solos en las corridas
+    siguientes, porque la ventana movil es de 7 dias.
     """
-    faltan = _falta("GSC_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_PATH")
-    sin_sitio = paises[paises["gsc_site_url"].isna()]["pais"].tolist() \
-        if not paises.empty else []
-    if len(faltan) == 2 or len(sin_sitio) == len(paises):
+    from urllib.parse import quote
+
+    con_id = [] if paises.empty else [
+        p["pais"] for _, p in paises.iterrows()
+        if _google_id(p, "gsc_site_url", "GSC_SITE_URL")]
+    if not _google_credencial() or not con_id:
         logging.warning(
             "  [aviso] Search Console: %s. Impresiones y clics en NULL.",
-            "sin credenciales" if len(faltan) == 2
-            else f"sin gsc_site_url en {', '.join(sin_sitio)}")
+            "sin credenciales" if not _google_credencial()
+            else "ningun pais tiene gsc_site_url ni GSC_SITE_URL_<PAIS>")
         return pd.DataFrame()
-    logging.warning("  [aviso] Search Console: conector sin implementar.")
-    return pd.DataFrame()
+
+    sesion = _google_sesion(GOOGLE_SCOPE_GSC)
+
+    def traer(pais, sitio, etiqueta):
+        datos = _google_pedir(
+            sesion,
+            "https://www.googleapis.com/webmasters/v3/sites/"
+            f"{quote(sitio, safe='')}/searchAnalytics/query",
+            {"startDate": desde.isoformat(), "endDate": hasta.isoformat(),
+             "dimensions": ["date"], "rowLimit": 25000},
+            etiqueta)
+        return [{"fecha": pd.to_datetime(r["keys"][0]).date(), "pais": pais["pais"],
+                 "impresiones": int(r.get("impressions") or 0),
+                 "clics": int(r.get("clicks") or 0),
+                 "posicion_media": _num(r.get("position"))}
+                for r in datos.get("rows") or []]
+
+    return _google_por_pais(paises, "gsc_site_url", "GSC_SITE_URL",
+                            "Search Console", traer)
 
 
 #: De la fuente que reporta Shopify al `plataforma` de `bi_marketing_cuenta`.
@@ -1642,6 +1795,16 @@ def atribucion(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
 
 # ── Orquestacion ──────────────────────────────────────────────────────────────
 
+#: Las tres fuentes web comparten fila (fecha, pais) y se escriben juntas. Si un dia
+#: GA4 falla para UN pais, o Search Console aun no entrega los ultimos dias, sus
+#: columnas llegan vacias en esa fila — y un UPSERT a secas borraria con NULL lo que
+#: una corrida anterior si habia traido. Estas columnas solo se sobrescriben con un
+#: valor; nunca con un hueco. (La venta de Shopify NO esta aqui: Shopify siempre
+#: trae todos los dias de la ventana, ceros incluidos.)
+COLUMNAS_QUE_NO_SE_BORRAN = ["sesiones", "usuarios", "impresiones", "clics",
+                             "posicion_media"]
+
+
 def _sm_reciente(loader) -> bool:
     """¿Se le pidio el gasto a Supermetrics hace menos de `SM_CADA_HORAS`?
 
@@ -1665,8 +1828,10 @@ def _sm_marcar(loader) -> None:
         conn.commit()
 
 
-def _escribir(loader, df, tabla, pk, resumen, seco):
-    """Escribe una tabla de aterrizaje. Un fallo no aborta las demas."""
+def _escribir(loader, df, tabla, pk, resumen, seco, coalesce=None):
+    """Escribe una tabla de aterrizaje. Un fallo no aborta las demas.
+
+    `coalesce`: columnas que NO se pisan con NULL (ver `COLUMNAS_QUE_NO_SE_BORRAN`)."""
     if df is None or df.empty:
         resumen.append((tabla, 0, "sin datos"))
         return
@@ -1674,7 +1839,8 @@ def _escribir(loader, df, tabla, pk, resumen, seco):
         resumen.append((tabla, len(df), "(seco) no escrito"))
         return
     try:
-        n = upsert(loader, df, tabla, pk=pk, schema=SCHEMA)
+        n = upsert(loader, df, tabla, pk=pk, schema=SCHEMA,
+                   coalesce=[c for c in (coalesce or []) if c in df.columns])
         resumen.append((tabla, n, "OK"))
     except Exception as exc:                                # noqa: BLE001
         logging.error("%s: %s", tabla, exc)
@@ -1746,7 +1912,8 @@ def cargar(desde: str | None = None, solo_trm: bool = False,
             logging.error("%s: %s", nombre, exc)
     web = pd.concat(partes, axis=1).reset_index() if partes else pd.DataFrame()
     _escribir(loader, web, "bi_marketing_web_dia",
-              pk=["fecha", "pais"], resumen=resumen, seco=seco)
+              pk=["fecha", "pais"], resumen=resumen, seco=seco,
+              coalesce=COLUMNAS_QUE_NO_SE_BORRAN)
 
     # 4) Atribucion por canal.
     try:
@@ -1786,6 +1953,37 @@ def _tramo_historia(marca: date | None, hoy: date) -> tuple[date, date] | None:
     return max(HISTORIA_DESDE, hasta.replace(day=1)), hasta
 
 
+def _fuentes_web(paises: pd.DataFrame) -> list[str]:
+    """Las fuentes web que hoy tienen con que cargar, en orden estable."""
+    fuentes = []
+    if _shopify_credenciales(paises)[0]:
+        fuentes.append("shopify")
+    # ⚠ Solo cuenta una credencial que SE PUEDE USAR. En Railway la variable estuvo
+    # meses con una ruta de fichero: darla por buena cambiaria la clave de la marca,
+    # recargaria toda la historia SIN GA4, y el dia que la credencial se arreglara
+    # ya no quedaria nada por recargar.
+    if _google_credencial_usable():
+        for nombre, columna, variable in (("ga4", "ga4_property_id", "GA4_PROPERTY_ID"),
+                                          ("gsc", "gsc_site_url", "GSC_SITE_URL")):
+            if any(_google_id(p, columna, variable) for _, p in paises.iterrows()):
+                fuentes.append(nombre)
+    return fuentes
+
+
+def _modelo_historia(fuentes: list[str]) -> str:
+    """
+    La clave de la marca de la historia, que DEPENDE de las fuentes conectadas.
+
+    ⚠ Asi, el dia que se conecta GA4 o Search Console la clave cambia, no hay marca
+    para ella, y la historia se recarga sola con la fuente nueva dentro — sin que
+    nadie tenga que acordarse de borrar nada. Con solo Shopify es la clave de
+    siempre, para no recargar lo ya cargado.
+    """
+    if fuentes == ["shopify"]:
+        return MODELO_HISTORIA
+    return "marketing_web_historia:" + "+".join(sorted(fuentes))
+
+
 def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | None:
     """
     Carga UN tramo de la historia de Shopify que todavia falta, y avanza la marca.
@@ -1806,12 +2004,14 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
     """
     loader = DBLoader()
     paises, _ = _config(loader)
-    if paises.empty or not _shopify_credenciales(paises)[0]:
+    fuentes = [] if paises.empty else _fuentes_web(paises)
+    if not fuentes:
         return None      # sin credenciales no hay nada que rellenar; `cargar()` ya avisa
+    modelo = _modelo_historia(fuentes)
 
     df = loader.consultar(
         "SELECT ultimo_write::date AS marca FROM marts.etl_control WHERE modelo = %s",
-        [MODELO_HISTORIA])
+        [modelo])
     marca = None
     if df is not None and not df.empty and not pd.isna(df["marca"].iloc[0]):
         marca = pd.Timestamp(df["marca"].iloc[0]).date()
@@ -1820,8 +2020,8 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
     if tramo is None:
         return None
     desde, hasta = tramo
-    logging.info("Historia de Shopify: falta desde %s; se carga %s -> %s.",
-                 HISTORIA_DESDE, desde, hasta)
+    logging.info("Historia web (%s): falta desde %s; se carga %s -> %s.",
+                 "+".join(fuentes), HISTORIA_DESDE, desde, hasta)
 
     resumen = cargar(desde=desde.isoformat(), hasta=hasta.isoformat(),
                      solo_shopify=True, seco=seco)
@@ -1839,7 +2039,7 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
             "VALUES (%s, %s, now()) "
             "ON CONFLICT (modelo) DO UPDATE "
             "SET ultimo_write = EXCLUDED.ultimo_write, actualizado = now()",
-            (MODELO_HISTORIA, desde))
+            (modelo, desde))
         conn.commit()
     logging.info("  historia de Shopify: cargado hasta %s%s.", desde,
                  " — COMPLETA" if desde <= HISTORIA_DESDE else "")
