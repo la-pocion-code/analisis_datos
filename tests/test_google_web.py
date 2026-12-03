@@ -112,6 +112,15 @@ class TestGA4(unittest.TestCase):
                                     EC={"ga4_property_id": "222"}))
         self.assertEqual(df["pais"].tolist(), ["CO"])
 
+    def test_la_misma_propiedad_en_dos_paises_aborta_en_vez_de_contar_doble(self):
+        # Estado real del 2026-12-03: cuatro variables en Railway y UNA propiedad.
+        s = SesionFalsa({"properties/111": ga4(("20261101", 7, 5))})
+        with self.assertRaises(M.ErrorGoogle) as ctx:
+            self._cargar(s, paises(CO={"ga4_property_id": "111"}, EC={}),
+                         GA4_PROPERTY_ID_EC="111")
+        self.assertIn("CO, EC", str(ctx.exception))
+        self.assertEqual(s.posts, [])     # no llega a pedir nada
+
     def test_si_fallan_todos_levanta_y_dice_el_motivo(self):
         s = SesionFalsa({"properties/111": Resp(403, None, "PERMISSION_DENIED")})
         with self.assertRaises(M.ErrorGoogle) as ctx:

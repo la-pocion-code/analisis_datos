@@ -1542,6 +1542,23 @@ def _google_por_pais(paises, columna, variable, nombre, traer) -> pd.DataFrame:
     dato deja sus columnas en NULL, que la hoja ya sabe leer como «la fuente no lo
     entrega». Pero si fallan TODOS se levanta, porque eso es la credencial.
     """
+    # ⚠⚠ Un mismo identificador en dos paises contaria el MISMO trafico dos veces,
+    # una por pais, sin ningun error. No es teorico: el 2026-12-03 habia cuatro
+    # `GA4_PROPERTY_ID_*` en Railway y la cuenta de Analytics tenia UNA sola
+    # propiedad. Se aborta la fuente y se dice que paises chocan.
+    por_ident = {}
+    for _, p in paises.iterrows():
+        ident = _google_id(p, columna, variable)
+        if ident:
+            por_ident.setdefault(ident, []).append(p["pais"])
+    repetidos = {i: ps for i, ps in por_ident.items() if len(ps) > 1}
+    if repetidos:
+        raise ErrorGoogle(
+            f"{nombre}: el mismo identificador esta puesto en varios paises ("
+            + "; ".join(f"{i} en {', '.join(ps)}" for i, ps in sorted(repetidos.items()))
+            + "). Su trafico se contaria una vez por pais. Deja cada identificador "
+            f"en UN solo pais (columna `{columna}` o variable `{variable}_<PAIS>`).")
+
     filas, errores, pedidos = [], [], 0
     for _, p in paises.iterrows():
         ident = _google_id(p, columna, variable)
