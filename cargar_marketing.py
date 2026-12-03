@@ -713,14 +713,19 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
     Ads y TikTok), por Supermetrics. Tres modos, segun el entorno:
 
     · sin `META_TOKEN`             todo por Supermetrics, como hasta el 2026-12-03.
-    · con `META_TOKEN`             Meta se ESCRIBE de la Marketing API. Mientras
-                                   tanto, cuando toca Supermetrics se le sigue
-                                   pidiendo Meta para dos cosas: que el log diga
-                                   si las dos vias cuadran (`_meta_paridad`) y
-                                   como respaldo de la cuenta que falle directa.
-    · con `META_DIRECTO=1` ademas  a Supermetrics ya no se le pide Meta. Se
-                                   enciende cuando la paridad esta vista, y es lo
-                                   que deja de gastar su cuota.
+    · con `META_TOKEN`             Meta SOLO por la Marketing API: a Supermetrics
+                                   ya no se le pide Meta.
+    · con `META_COMPARAR=1` ademas a Supermetrics se le vuelve a pedir Meta para
+                                   que el log diga si las dos vias cuadran
+                                   (`_meta_paridad`) y como respaldo de la cuenta
+                                   que falle directa.
+
+    La paridad se vio el 2026-12-03 y fue EXACTA en Colombia (55.801.507 COP y 2.844
+    compras por las dos vias). En Ecuador Supermetrics no traia nada y la via directa
+    3.073.775 COP: el conector interactivo de Supermetrics, preguntado por campana,
+    da exactamente esa suma en las campanas de venta. O sea que la consulta del
+    cargador a Supermetrics, con su filtro de objetivo, devolvia vacio — y Ecuador
+    salio sin inversion de Meta todo 2026. Por eso la comparacion ya no es el defecto.
 
     ⚠ Para volver atras basta quitar `META_TOKEN`: todo regresa a Supermetrics.
 
@@ -738,7 +743,7 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
 
     es_meta = cuentas["plataforma"] == "Meta"
     con_token = bool(os.getenv("META_TOKEN"))
-    solo_directo = con_token and os.getenv("META_DIRECTO") == "1"
+    solo_directo = con_token and os.getenv("META_COMPARAR") != "1"
     if not con_token:
         # Solo se mira si EXISTE, nunca se imprime. El 2026-12-03 el token se puso y
         # la via directa no corrio: sin esta linea, el log no decia por que.
@@ -2077,9 +2082,83 @@ def _modelo_historia(fuentes: list[str], paises: list[str]) -> str:
             + ":" + ",".join(sorted(paises)))
 
 
+def _marca(loader, modelo: str) -> date | None:
+    """El primer dia ya cargado de una historia, o None si no se ha empezado."""
+    df = loader.consultar(
+        "SELECT ultimo_write::date AS marca FROM marts.etl_control WHERE modelo = %s",
+        [modelo])
+    if df is not None and not df.empty and not pd.isna(df["marca"].iloc[0]):
+        return pd.Timestamp(df["marca"].iloc[0]).date()
+    return None
+
+
+def _marcar(loader, modelo: str, desde: date) -> None:
+    with loader.get_connection() as conn:
+        conn.cursor().execute(
+            "INSERT INTO marts.etl_control (modelo, ultimo_write, actualizado) "
+            "VALUES (%s, %s, now()) "
+            "ON CONFLICT (modelo) DO UPDATE "
+            "SET ultimo_write = EXCLUDED.ultimo_write, actualizado = now()",
+            (modelo, desde))
+        conn.commit()
+
+
+#: Prefijo de la marca de la historia del gasto de Meta por la via directa.
+MODELO_HISTORIA_META = "marketing_meta_historia"
+
+
+def _rellenar_historia_meta(loader, cuentas: pd.DataFrame, hoy: date,
+                            seco: bool = False) -> tuple | None:
+    """
+    Carga UN mes hacia atras del gasto de Meta por la Marketing API.
+
+    ⚠⚠ **Existe porque Ecuador y Rep. Dominicana no tenian ni una fila de Meta en
+    2026**: Ecuador porque la consulta a Supermetrics con su filtro de objetivo
+    devolvia vacio, y Rep. Dominicana porque el plan no la admitia. La carga normal
+    solo mira 7 dias, asi que sin esto tendrian inversion de Meta desde el dia que
+    se puso el token y cero hacia atras: un ROAS de enero a noviembre inflado.
+
+    Escribe solo Meta (no toca Google ni TikTok) y por la misma clave que la carga
+    normal, asi que en Colombia reescribe lo que ya habia con las mismas cifras
+    (la paridad fue exacta). La marca depende de las cuentas: al dar de alta una
+    cuenta de Meta nueva, su historia se carga sola.
+
+    La marca solo avanza si NINGUNA cuenta fallo. Un mes sin gasto es legitimo.
+    """
+    if not os.getenv("META_TOKEN") or cuentas.empty:
+        return None
+    meta = cuentas[cuentas["plataforma"] == "Meta"]
+    if meta.empty:
+        return None
+    modelo = MODELO_HISTORIA_META + ":" + ",".join(sorted(meta["cuenta_id"].astype(str)))
+    tramo = _tramo_historia(_marca(loader, modelo), hoy)
+    if tramo is None:
+        return None
+    desde, hasta = tramo
+    logging.info("Historia de Meta (directo): falta desde %s; se carga %s -> %s.",
+                 HISTORIA_DESDE, desde, hasta)
+
+    filas, errores = _gasto_meta(meta, desde, hasta)
+    if errores:
+        logging.warning("  [aviso] historia de Meta: el tramo %s -> %s tuvo errores "
+                        "(%s). La marca no avanza y se reintenta en la proxima "
+                        "corrida.", desde, hasta, "; ".join(errores[:3]))
+        return None
+    if seco:
+        return desde, hasta
+    if filas:
+        upsert(loader, pd.DataFrame(filas), "bi_marketing_gasto_dia",
+               pk=["fecha", "pais", "plataforma"], schema=SCHEMA)
+    _marcar(loader, modelo, desde)
+    logging.info("  historia de Meta: %d filas, cargado hasta %s%s.", len(filas), desde,
+                 " — COMPLETA" if desde <= HISTORIA_DESDE else "")
+    return desde, hasta
+
+
 def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | None:
     """
     Carga UN tramo de la historia de Shopify que todavia falta, y avanza la marca.
+    (Y, antes, un tramo de la historia de Meta: `_rellenar_historia_meta`.)
 
     ⚠⚠ **Existe porque la carga normal solo mira 7 dias.** El dia que se conecto
     Shopify (2026-12-02) la hoja tenia la inversion desde enero y la venta de la
@@ -2096,20 +2175,20 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
     cargados meses que nadie cargo.
     """
     loader = DBLoader()
-    paises, _ = _config(loader)
+    paises, cuentas = _config(loader)
+    hoy = hoy or date.today()
+    # En su propio try: que un tramo de Meta falle no puede parar la venta web.
+    try:
+        _rellenar_historia_meta(loader, cuentas, hoy, seco)
+    except Exception as exc:                                # noqa: BLE001
+        logging.error("historia de Meta: %s", exc)
+
     fuentes = [] if paises.empty else _fuentes_web(paises)
     if not fuentes:
         return None      # sin credenciales no hay nada que rellenar; `cargar()` ya avisa
     modelo = _modelo_historia(fuentes, list(paises["pais"]))
 
-    df = loader.consultar(
-        "SELECT ultimo_write::date AS marca FROM marts.etl_control WHERE modelo = %s",
-        [modelo])
-    marca = None
-    if df is not None and not df.empty and not pd.isna(df["marca"].iloc[0]):
-        marca = pd.Timestamp(df["marca"].iloc[0]).date()
-
-    tramo = _tramo_historia(marca, hoy or date.today())
+    tramo = _tramo_historia(_marca(loader, modelo), hoy)
     if tramo is None:
         return None
     desde, hasta = tramo
@@ -2126,14 +2205,7 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
                         "scope `read_all_orders` en las apps.", desde, hasta, estado)
         return None
 
-    with loader.get_connection() as conn:
-        conn.cursor().execute(
-            "INSERT INTO marts.etl_control (modelo, ultimo_write, actualizado) "
-            "VALUES (%s, %s, now()) "
-            "ON CONFLICT (modelo) DO UPDATE "
-            "SET ultimo_write = EXCLUDED.ultimo_write, actualizado = now()",
-            (modelo, desde))
-        conn.commit()
+    _marcar(loader, modelo, desde)
     logging.info("  historia de Shopify: cargado hasta %s%s.", desde,
                  " — COMPLETA" if desde <= HISTORIA_DESDE else "")
     return desde, hasta

@@ -208,16 +208,17 @@ class TestElEnrutado(unittest.TestCase):
         self.assertEqual(self._de(df, "RD", "Meta"), [5.0])     # la que SM no servia
         self.assertEqual(self._de(df, "CO", "Google"), [7.0])
 
-    def test_si_la_directa_falla_respalda_supermetrics(self):
-        df, _, _ = self._gasto(directas=[], err_meta=["CO/Meta: token caducado"],
-                               sm=[fila("CO", "Meta", 100), fila("CO", "Google", 7)],
-                               META_TOKEN=TOKEN)
+    def test_con_META_COMPARAR_si_la_directa_falla_respalda_supermetrics(self):
+        df, _, gs = self._gasto(directas=[], err_meta=["CO/Meta: token caducado"],
+                                sm=[fila("CO", "Meta", 100), fila("CO", "Google", 7)],
+                                META_TOKEN=TOKEN, META_COMPARAR="1")
+        self.assertIn("Meta", gs.call_args[0][0]["plataforma"].tolist())
         self.assertEqual(self._de(df, "CO", "Meta"), [100.0])
 
-    def test_con_META_DIRECTO_a_supermetrics_no_se_le_pide_meta(self):
+    def test_con_token_a_supermetrics_no_se_le_pide_meta(self):
+        # Desde el 2026-12-03 es el defecto: la paridad salio exacta.
         _, _, gs = self._gasto(directas=[fila("CO", "Meta", 101)],
-                               sm=[fila("CO", "Google", 7)],
-                               META_TOKEN=TOKEN, META_DIRECTO="1")
+                               sm=[fila("CO", "Google", 7)], META_TOKEN=TOKEN)
         self.assertEqual(gs.call_args[0][0]["plataforma"].tolist(), ["Google"])
 
     def test_cuando_no_toca_supermetrics_no_se_le_llama(self):
@@ -246,6 +247,85 @@ class TestElEnrutado(unittest.TestCase):
         with self.assertRaises(M.ErrorGasto):
             self._gasto(err_meta=["CO/Meta: x", "RD/Meta: x"],
                         err_sm=["CO/Google: x"], META_TOKEN=TOKEN)
+
+
+class TestLaHistoriaDeMeta(unittest.TestCase):
+    """Ecuador y Rep. Dominicana no tenian ni una fila de Meta en 2026."""
+    HOY = date(2026, 12, 3)
+    CUENTAS = catalogo(cuenta("CO"), cuenta("EC", cuenta_id="act_2"),
+                       cuenta("CO", plataforma="Google"))
+
+    class Loader:
+        def __init__(self, marca=None):
+            self.marca, self.marcas = marca, []
+
+        def consultar(self, sql, params=None):
+            return pd.DataFrame([{"marca": self.marca}] if self.marca else [])
+
+        def get_connection(self):
+            loader = self
+
+            class Con:
+                def __enter__(self_):
+                    return self_
+
+                def __exit__(self_, *a):
+                    return False
+
+                def cursor(self_):
+                    return self_
+
+                def execute(self_, sql, params=None):
+                    loader.marcas.append(params)
+
+                def commit(self_):
+                    pass
+            return Con()
+
+    def _correr(self, filas=(), errores=(), marca=None, **entorno):
+        limpio = {k: v for k, v in os.environ.items() if not k.startswith("META_")}
+        limpio.update(entorno)
+        loader = self.Loader(marca)
+        with mock.patch.dict(os.environ, limpio, clear=True), \
+                mock.patch.object(M, "_gasto_meta",
+                                  return_value=(list(filas), list(errores))) as gm, \
+                mock.patch.object(M, "upsert", return_value=len(filas)) as up:
+            r = M._rellenar_historia_meta(loader, self.CUENTAS, self.HOY)
+        return r, loader, gm, up
+
+    def test_carga_un_mes_hacia_atras_solo_de_las_cuentas_de_meta(self):
+        r, loader, gm, up = self._correr(filas=[fila("EC", "Meta", 9)], META_TOKEN=TOKEN)
+        self.assertEqual(r, (date(2026, 11, 1), date(2026, 11, 25)))
+        self.assertEqual(sorted(gm.call_args[0][0]["cuenta_id"]), ["act_1", "act_2"])
+        self.assertEqual(up.call_args[0][2], "bi_marketing_gasto_dia")
+        self.assertEqual(loader.marcas[0][1], date(2026, 11, 1))
+
+    def test_con_errores_la_marca_no_avanza_y_no_escribe(self):
+        r, loader, _, up = self._correr(errores=["EC/Meta: x"], META_TOKEN=TOKEN)
+        self.assertIsNone(r)
+        self.assertEqual(loader.marcas, [])
+        up.assert_not_called()
+
+    def test_un_mes_sin_gasto_avanza(self):
+        r, loader, _, up = self._correr(META_TOKEN=TOKEN)
+        self.assertIsNotNone(r)
+        up.assert_not_called()
+        self.assertEqual(len(loader.marcas), 1)
+
+    def test_sin_token_no_hace_nada(self):
+        r, _, gm, _ = self._correr()
+        self.assertIsNone(r)
+        gm.assert_not_called()
+
+    def test_con_la_historia_completa_no_llama_a_nadie(self):
+        r, _, gm, _ = self._correr(marca=M.HISTORIA_DESDE, META_TOKEN=TOKEN)
+        self.assertIsNone(r)
+        gm.assert_not_called()
+
+    def test_la_marca_depende_de_las_cuentas(self):
+        _, loader, _, _ = self._correr(META_TOKEN=TOKEN)
+        self.assertEqual(loader.marcas[0][0],
+                         M.MODELO_HISTORIA_META + ":act_1,act_2")
 
 
 class TestLaParidad(unittest.TestCase):
