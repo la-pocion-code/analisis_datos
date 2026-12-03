@@ -1389,6 +1389,57 @@ def _shopify_traer(paises: pd.DataFrame, desde: date, hasta: date) -> list:
     return traidas
 
 
+def _shopify_sondear_inactivos(loader) -> list[dict]:
+    """
+    Prueba la credencial de las tiendas de los paises INACTIVOS y dice en el log lo
+    que hace falta para activarlos. No carga ni una fila.
+
+    ⚠⚠ **Existe por la regla de «todas o ninguna».** Un pais se siembra con
+    `activo = FALSE` hasta tener su credencial; activarlo con una credencial que no
+    funciona aborta la venta web de TODOS los paises, y la hoja se queda sin
+    actualizar. Esto deja ver antes, sin riesgo, si la tienda responde y con que
+    identificador, moneda y zona horaria — que es justo lo que hay que escribir en el
+    catalogo al activarla, en vez de copiarlo a mano de la pantalla de Shopify.
+    """
+    df = loader.consultar(
+        "SELECT pais, nombre, moneda_reporte, timezone, shopify_shop "
+        "FROM marts.bi_marketing_pais WHERE NOT activo ORDER BY orden")
+    if df is None or df.empty:
+        return []
+    con, _ = _shopify_credenciales(df)
+    if not con:
+        return []
+
+    import requests
+
+    sesion = requests.Session()
+    salida = []
+    for pais, dominio, cred in con:
+        etiqueta = f"{pais['pais']}/Shopify (inactivo)"
+        try:
+            token = _shopify_token(sesion, dominio, cred, etiqueta)
+            shop = _shopify_pedir(sesion, dominio, token, Q_SHOPIFY_TIENDA, {},
+                                  etiqueta).get("shop") or {}
+        except ErrorShopify as exc:
+            logging.warning("  [aviso] %s: la credencial NO funciona todavia, asi que "
+                            "NO hay que activarlo: %s", etiqueta, exc)
+            continue
+        info = {"pais": pais["pais"], "gid": shop.get("id"),
+                "moneda": shop.get("currencyCode"), "zona": shop.get("ianaTimezone")}
+        salida.append(info)
+        logging.info("  %s: la credencial funciona. Para activarlo: shopify_shop=%s, "
+                     "timezone=%s. La tienda vende en %s y el catalogo reporta en %s%s.",
+                     etiqueta, info["gid"], info["zona"], info["moneda"],
+                     pais["moneda_reporte"],
+                     "" if info["moneda"] == pais["moneda_reporte"]
+                     else " -> hace falta su fila en marts.bi_tasa_manual")
+        if info["zona"] and info["zona"] != pais["timezone"]:
+            logging.warning("      [aviso] %s: la zona del catalogo (%s) no es la de la "
+                            "tienda (%s): los dias se partirian por otra hora.",
+                            etiqueta, pais["timezone"], info["zona"])
+    return salida
+
+
 def web_shopify(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
     """
     Venta neta, impuestos y pedidos por dia y pais, via la Admin API de Shopify.
@@ -1932,6 +1983,14 @@ def cargar(desde: str | None = None, solo_trm: bool = False,
               pk=["fecha", "pais"], resumen=resumen, seco=seco,
               coalesce=COLUMNAS_QUE_NO_SE_BORRAN)
 
+    # 3b) Las tiendas de paises que aun no estan activos: solo se prueba que su
+    #     credencial funcione. No carga nada. Solo en la corrida normal.
+    if not desde:
+        try:
+            _shopify_sondear_inactivos(loader)
+        except Exception as exc:                            # noqa: BLE001
+            logging.error("sondeo de tiendas inactivas: %s", exc)
+
     # 4) Atribucion por canal.
     try:
         _escribir(loader, atribucion(paises, d0, d1),
@@ -1987,18 +2046,21 @@ def _fuentes_web(paises: pd.DataFrame) -> list[str]:
     return fuentes
 
 
-def _modelo_historia(fuentes: list[str]) -> str:
+def _modelo_historia(fuentes: list[str], paises: list[str]) -> str:
     """
-    La clave de la marca de la historia, que DEPENDE de las fuentes conectadas.
+    La clave de la marca de la historia, que DEPENDE de las fuentes conectadas y de
+    los paises activos.
 
-    ⚠ Asi, el dia que se conecta GA4 o Search Console la clave cambia, no hay marca
-    para ella, y la historia se recarga sola con la fuente nueva dentro — sin que
-    nadie tenga que acordarse de borrar nada. Con solo Shopify es la clave de
-    siempre, para no recargar lo ya cargado.
+    ⚠ Asi, el dia que se conecta GA4 o Search Console, o que se activa un pais (Peru,
+    2026-12-03), la clave cambia, no hay marca para ella, y la historia se recarga
+    sola con lo nuevo dentro — sin que nadie tenga que acordarse de borrar nada.
+    Hasta ese dia la clave solo miraba las fuentes: un pais nuevo se habria quedado
+    con los 7 dias de la ventana y la marca diciendo «historia completa».
+
+    Recargar lo que ya estaba no hace dano: es un UPSERT de las mismas cifras.
     """
-    if fuentes == ["shopify"]:
-        return MODELO_HISTORIA
-    return "marketing_web_historia:" + "+".join(sorted(fuentes))
+    return ("marketing_web_historia:" + "+".join(sorted(fuentes))
+            + ":" + ",".join(sorted(paises)))
 
 
 def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | None:
@@ -2024,7 +2086,7 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
     fuentes = [] if paises.empty else _fuentes_web(paises)
     if not fuentes:
         return None      # sin credenciales no hay nada que rellenar; `cargar()` ya avisa
-    modelo = _modelo_historia(fuentes)
+    modelo = _modelo_historia(fuentes, list(paises["pais"]))
 
     df = loader.consultar(
         "SELECT ultimo_write::date AS marca FROM marts.etl_control WHERE modelo = %s",

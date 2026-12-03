@@ -183,15 +183,23 @@ class TestNoSeBorraConNullLoQueYaHabia(unittest.TestCase):
 
 class TestLaHistoriaSeRecargaAlConectarUnaFuente(unittest.TestCase):
 
-    def test_con_solo_shopify_es_la_marca_de_siempre(self):
-        self.assertEqual(M._modelo_historia(["shopify"]), M.MODELO_HISTORIA)
+    PAISES = ["CO", "EC", "RD"]
 
     def test_con_otra_fuente_la_marca_es_otra(self):
-        con_ga4 = M._modelo_historia(["shopify", "ga4"])
-        self.assertNotEqual(con_ga4, M.MODELO_HISTORIA)
-        self.assertNotEqual(con_ga4, M._modelo_historia(["shopify", "ga4", "gsc"]))
+        base = M._modelo_historia(["shopify"], self.PAISES)
+        con_ga4 = M._modelo_historia(["shopify", "ga4"], self.PAISES)
+        self.assertNotEqual(con_ga4, base)
+        self.assertNotEqual(con_ga4, M._modelo_historia(["shopify", "ga4", "gsc"], self.PAISES))
         # El orden en que se detectan no cambia la clave.
-        self.assertEqual(con_ga4, M._modelo_historia(["ga4", "shopify"]))
+        self.assertEqual(con_ga4, M._modelo_historia(["ga4", "shopify"], self.PAISES))
+
+    def test_con_un_pais_nuevo_la_marca_es_otra(self):
+        # Sin esto, Peru se habria quedado con los 7 dias de la ventana y la marca
+        # diciendo «historia completa».
+        self.assertNotEqual(M._modelo_historia(["shopify"], self.PAISES),
+                            M._modelo_historia(["shopify"], self.PAISES + ["PE"]))
+        self.assertEqual(M._modelo_historia(["shopify"], ["RD", "CO", "EC"]),
+                         M._modelo_historia(["shopify"], self.PAISES))
 
     def test_las_fuentes_salen_de_lo_que_hay_configurado(self):
         df = paises(CO={"ga4_property_id": "111"})

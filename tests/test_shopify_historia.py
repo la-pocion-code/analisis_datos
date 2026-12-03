@@ -11,6 +11,7 @@ Nacen del 2026-12-02, el dia que Shopify cargo por primera vez contra la API rea
   - la carga solo miraba 7 dias: la historia se rellena por tramos, y la marca solo
     avanza si el tramo se escribio.
 """
+import logging
 import os
 import sys
 import unittest
@@ -227,7 +228,8 @@ class TestLaMarcaSoloAvanzaSiSeEscribio(unittest.TestCase):
     def test_un_tramo_escrito_avanza_la_marca_a_su_primer_dia(self):
         resultado, loader, cargar = self._correr("OK")
         self.assertEqual(resultado, (date(2026, 11, 1), date(2026, 11, 24)))
-        self.assertEqual(loader.escrito, [(M.MODELO_HISTORIA, date(2026, 11, 1))])
+        self.assertEqual(loader.escrito,
+                         [(M._modelo_historia(["shopify"], ["CO"]), date(2026, 11, 1))])
         self.assertEqual(cargar.call_args.kwargs,
                          {"desde": "2026-11-01", "hasta": "2026-11-24",
                           "solo_shopify": True, "seco": False})
@@ -262,6 +264,64 @@ class TestLaVentanaAcotada(unittest.TestCase):
                          (date(2026, 1, 1), date(2026, 1, 31)))
         self.assertEqual(M._ventana("2026-01-01", "2999-01-01")[1], ayer)
         self.assertEqual(M._ventana(None)[1], ayer)
+
+
+
+class TestElSondeoDeTiendasInactivas(unittest.TestCase):
+    """
+    Un pais se siembra inactivo hasta tener credencial. Activarlo con una que no
+    funciona aborta la venta web de TODOS (regla de «todas o ninguna»), asi que
+    antes se prueba, sin cargar nada.
+    """
+    PE = {"pais": "PE", "nombre": "Peru", "moneda_reporte": "PEN",
+          "timezone": "America/Lima", "shopify_shop": None}
+
+    class Loader:
+        def __init__(self, filas):
+            self.filas = filas
+
+        def consultar(self, sql, params=None):
+            assert "NOT activo" in sql, sql
+            return pd.DataFrame(self.filas)
+
+    def setUp(self):
+        M._SHOPIFY_TOKENS.clear()
+        M._SHOPIFY_SCOPES.clear()
+
+    def _sondear(self, sesion, **variables):
+        from tests import test_shopify_credenciales as C
+        with C.entorno(**variables), mock.patch("requests.Session", return_value=sesion):
+            with self.assertLogs(level="INFO") as logs:
+                logging.info("inicio")
+                r = M._shopify_sondear_inactivos(self.Loader([self.PE]))
+        return r, " | ".join(logs.output)
+
+    def _credencial(self):
+        from tests import test_shopify_credenciales as C
+        return {"SHOPIFY_SHOP_PE": "lapocionperu.myshopify.com",
+                "SHOPIFY_CLIENT_ID_PE": "id", "SHOPIFY_CLIENT_SECRET_PE": C.SECRETO}
+
+    def test_con_credencial_dice_lo_que_hay_que_escribir_y_no_pide_pedidos(self):
+        from tests import test_shopify_credenciales as C
+        s = C.SesionFalsa(gid="gid://shopify/Shop/77")
+        r, log = self._sondear(s, **self._credencial())
+        self.assertEqual(r[0]["gid"], "gid://shopify/Shop/77")
+        self.assertIn("gid://shopify/Shop/77", log)
+        self.assertNotIn(C.SECRETO, log)
+        self.assertTrue(all("orders(" not in p["json"]["query"] for p in s.graphql()))
+
+    def test_una_credencial_que_falla_avisa_y_no_levanta(self):
+        from tests import test_shopify_credenciales as C
+        s = C.SesionFalsa(canje=C.Resp(400, {"error": "shop_not_permitted"}))
+        r, log = self._sondear(s, **self._credencial())
+        self.assertEqual(r, [])
+        self.assertIn("NO hay que activarlo", log)
+
+    def test_sin_credencial_no_llama_a_nadie(self):
+        from tests import test_shopify_credenciales as C
+        s = C.SesionFalsa()
+        r, _ = self._sondear(s)
+        self.assertEqual((r, s.posts), ([], []))
 
 
 if __name__ == "__main__":

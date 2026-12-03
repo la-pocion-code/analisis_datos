@@ -128,14 +128,23 @@ VALUES
      'es el que mas depende de la TRM diaria.'),
     ('RD', 'Rep. Dom.', 'USD', 'es-DO', 'America/Santo_Domingo', 30, TRUE,
      'gid://shopify/Shop/56489836616', NULL, NULL,
-     'No tiene TikTok (no hay fila en bi_marketing_cuenta).')
+     'No tiene TikTok (no hay fila en bi_marketing_cuenta).'),
+    -- Peru nace INACTIVO (2026-12-03) y se activa a mano cuando el sondeo del
+    -- cargador (`_shopify_sondear_inactivos`) diga que su credencial funciona, con
+    -- el GID que ese mismo sondeo escribe en el log. Reporta en PEN, la moneda de
+    -- su tienda, igual que Colombia en COP: asi su venta no necesita tasa.
+    ('PE', 'Perú',      'PEN', 'es-PE', 'America/Lima',          40, FALSE,
+     NULL, NULL, NULL,
+     'Tienda lapocionperu.myshopify.com. Sin cuentas de anuncios en el catalogo.')
 ON CONFLICT (pais) DO UPDATE
     SET nombre         = EXCLUDED.nombre,
         moneda_reporte = EXCLUDED.moneda_reporte,
         locale         = EXCLUDED.locale,
         timezone       = EXCLUDED.timezone,
         orden          = EXCLUDED.orden,
-        shopify_shop   = EXCLUDED.shopify_shop,
+        -- Un NULL en la semilla no borra un GID ya escrito (el de un pais que se
+        -- activo a mano despues de sembrarlo sin el).
+        shopify_shop   = COALESCE(EXCLUDED.shopify_shop, marts.bi_marketing_pais.shopify_shop),
         nota           = EXCLUDED.nota;
 -- ⚠ `activo`, `ga4_property_id` y `gsc_site_url` NO se pisan en el UPDATE: los
 -- dos ultimos se rellenan cuando existan las propiedades, y re-ejecutar este
