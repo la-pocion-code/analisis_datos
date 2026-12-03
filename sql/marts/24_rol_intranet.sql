@@ -298,6 +298,13 @@ GRANT SELECT ON
     marts.v_inventario_movimiento_hoy -- que entro y que salio, con el usage de las dos puntas
 TO intranet_ro;
 
+-- Inventario POR LOTE (40_inventario_lotes.sql) ⇒ re-ejecutar ESTE archivo después del 40.
+-- ⚠ `dim_lote` cruda queda NEGADA, como `dim_ubicacion`: la vista ya la resuelve y la acota a
+-- lo que tiene existencia interna hoy.
+GRANT SELECT ON
+    marts.v_inventario_lote           -- la foto por producto x ubicacion x lote, con sus fechas
+TO intranet_ro;
+
 -- Bitácora de refresco: la intranet la lee para invalidar su caché y mostrar
 -- "datos actualizados hace X". Solo SELECT (la escribe el ETL con su rol).
 GRANT SELECT ON marts.bi_mv_refresh TO intranet_ro;

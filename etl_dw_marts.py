@@ -1011,7 +1011,12 @@ def _fecha(v):
 ALMACEN_FIELDS = ["id", "name", "code", "company_id", "active"]
 UBICACION_FIELDS = ["id", "complete_name", "usage", "warehouse_id", "company_id"]
 QUANT_FIELDS = ["id", "product_id", "location_id", "lot_id", "quantity",
-                "reserved_quantity", "company_id", "write_date"]
+                "reserved_quantity", "company_id", "write_date", "in_date"]
+#: El lote. ⚠ `expiration_date` NO está aquí a propósito: solo existe si Odoo tiene instalado
+#: `product_expiry`, y medido el 2026-12-03 NO lo tiene. Pedir un campo que no existe hace
+#: fallar la lectura entera, así que `cargar_lotes` lo añade solo si `fields_get` lo confirma.
+LOTE_FIELDS = ["id", "name", "product_id", "company_id", "create_date"]
+LOTE_CAMPO_VENCIMIENTO = "expiration_date"
 MOVLIN_FIELDS = ["id", "product_id", "location_id", "location_dest_id", "quantity", "date"]
 
 #: Centinela de «sin almacén» / «sin lote». ⚠ Medido: 4 de las 63 ubicaciones internas no
@@ -1019,6 +1024,74 @@ MOVLIN_FIELDS = ["id", "product_id", "location_id", "location_dest_id", "quantit
 #: 52,4 % de los quants tiene lote. Un NULL en una PK compuesta rompería el ON CONFLICT, y
 #: descartar esas filas descuadraría el total: se marcan y se muestran.
 SIN_DATO = -1
+
+
+def _dia_bogota(v):
+    """
+    Un `datetime` de Odoo (texto, en UTC) como DÍA de Bogotá. `None` si no hay o no se entiende.
+
+    ⚠ Colombia es UTC−5 fijo, sin horario de verano: un lote ingresado a las 20:00 de Bogotá
+    está sellado en Odoo a la 01:00 del día SIGUIENTE, y cortar el texto a 10 caracteres lo
+    fecharía un día tarde.
+    """
+    if not v:
+        return None
+    try:
+        t = pd.Timestamp(str(v)[:19])
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(t):
+        return None
+    return (t - timedelta(hours=5)).date()
+
+
+def cargar_lotes(od, loader, lote_ids, ahora=None):
+    """
+    `dim_lote`: el nombre y las fechas de los lotes que hoy tienen existencia interna.
+
+    ⚠ UPSERT sin borrar: el hecho guarda historia, y un lote que mañana ya no tenga existencia
+    sigue haciendo falta para rotular los días pasados.
+
+    ⚠⚠ La fecha de vencimiento se lee SOLO SI EL CAMPO EXISTE en Odoo. Medido el 2026-12-03:
+    `product_expiry` está sin instalar y `stock.lot` no tiene `expiration_date`. Mientras sea
+    así la columna queda en NULL — y NO se deduce del nombre del lote. Devuelve
+    `(lotes_cargados, con_vencimiento)`.
+    """
+    ids = sorted({i for i in lote_ids if i and i != SIN_DATO})
+    if not ids:
+        return 0, 0
+    campos = list(LOTE_FIELDS)
+    existe = od._exec("stock.lot", "fields_get", [[LOTE_CAMPO_VENCIMIENTO]],
+                      {"attributes": ["type"]}) or {}
+    hay_vencimiento = LOTE_CAMPO_VENCIMIENTO in existe
+    if hay_vencimiento:
+        campos.append(LOTE_CAMPO_VENCIMIENTO)
+    lotes = od.read("stock.lot", ids, campos, context=CTX_ALL)
+    filas = [{
+        "lote_id": as_int(l["id"]), "nombre": l.get("name"),
+        "producto_id": m2o_id(l.get("product_id")),
+        "empresa_id": m2o_id(l.get("company_id")),
+        "creado_en": _dia_bogota(l.get("create_date")),
+        "fecha_vencimiento": (_dia_bogota(l.get(LOTE_CAMPO_VENCIMIENTO))
+                              if hay_vencimiento else None),
+        # ⚠ Explícito, como en el hecho: ver el comentario de `upsert`.
+        "_loaded_at": ahora,
+    } for l in lotes]
+    if not filas:
+        return 0, 0
+    df = pd.DataFrame(filas)
+    if ahora is None:
+        df = df.drop(columns=["_loaded_at"])
+    # ⚠ `astype(object)`: con todas las fechas en None pandas haría la columna float (NaN) o
+    # datetime64 (NaT), y un NaT no pasa por el `_nat` de `upsert` como NULL.
+    for col in ("creado_en", "fecha_vencimiento"):
+        df[col] = df[col].astype(object)
+    upsert(loader, df, "dim_lote", "lote_id")
+    con_venc = sum(1 for f in filas if f["fecha_vencimiento"])
+    logging.info(f"  inventario: {len(filas)} lotes en dim_lote "
+                 f"({con_venc} con fecha de vencimiento"
+                 f"{'' if hay_vencimiento else '; Odoo no tiene el campo'})")
+    return len(filas), con_venc
 
 
 def cargar_inventario(od, loader, hoy=None):
@@ -1087,13 +1160,32 @@ def cargar_inventario(od, loader, hoy=None):
             # ⚠⚠ Va EXPLÍCITO, no lo pone el DEFAULT de la columna: ver el comentario de
             # `upsert`. Sin esto el reloj de frescura del tablero se congela y miente.
             "_loaded_at": ahora,
+            "fecha_ingreso": None,
         })
         acc["cantidad"] += float(q.get("quantity") or 0)
         acc["reservada"] += float(q.get("reserved_quantity") or 0)
+        # La fecha de ingreso (`in_date`, ALMACENADA). Varios quants de la misma clave: gana
+        # la MÁS ANTIGUA, que es la que le importa a quien rota por antigüedad.
+        ingreso = _dia_bogota(q.get("in_date"))
+        if ingreso and (acc["fecha_ingreso"] is None or ingreso < acc["fecha_ingreso"]):
+            acc["fecha_ingreso"] = ingreso
 
     if filas:
-        upsert(loader, pd.DataFrame(list(filas.values())), "fact_inventario_dia",
+        df_inv = pd.DataFrame(list(filas.values()))
+        # ⚠ `object`: una columna de fechas con huecos no debe llegar a `upsert` como NaT.
+        df_inv["fecha_ingreso"] = df_inv["fecha_ingreso"].astype(object)
+        upsert(loader, df_inv, "fact_inventario_dia",
                ["fecha_key", "producto_id", "ubicacion_id", "lote_id"])
+
+    # ── los lotes (nombre y fechas) ──
+    # ⚠⚠ DESPUÉS de la foto y con su propio `try`: la foto es la historia IRREVERSIBLE y el
+    # nombre de un lote no. Si esto falla, el tick siguiente lo repone; al revés, se pierde
+    # un día de existencias para siempre.
+    try:
+        cargar_lotes(od, loader, {f["lote_id"] for f in filas.values()}, ahora)
+    except Exception as e:  # noqa: BLE001
+        logging.error(f"  inventario: NO se pudieron cargar los lotes ({type(e).__name__}: {e}); "
+                      f"la foto de existencias sí quedó cargada")
     total = sum(f["cantidad"] for f in filas.values())
     con_lote = sum(1 for f in filas.values() if f["lote_id"] != SIN_DATO)
     logging.info(f"  inventario: {len(filas)} filas de existencia ({total:,.0f} uds, "

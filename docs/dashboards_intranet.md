@@ -1742,3 +1742,29 @@ filtro, el laxo también, y no son mérito de este. La vista deja fuera 2.072 = 
 ⚠ **Re-ejecutar `24_rol_intranet.sql` DESPUÉS** (allí vive el `GRANT`).
 ⚠ **No materializa nada**: no entra en `refrescar_mv_dashboards.py` ni toca `bi_mv_refresh`. Se
 mantiene al día sola, porque lee `dim_tercero`, que el ETL refresca en cada tick.
+
+## Inventario por lote (`40_inventario_lotes.sql`, 2026-12-03)
+
+La hoja de Inventario de la intranet gana una pestaña por lote. Lo que publica este repo:
+
+- **`marts.dim_lote`**: nombre del lote (`stock.lot.name`), producto, empresa, `creado_en` y
+  `fecha_vencimiento`. Se carga en cada tick dentro de `cargar_inventario` (`cargar_lotes`),
+  con UPSERT y sin borrar. Negada a `intranet_ro`.
+- **`fact_inventario_dia.fecha_ingreso`**: `stock.quant.in_date` como día de Bogotá (la más
+  antigua de los quants de la misma clave). NULL en los días anteriores al 2026-12-03.
+- **`marts.v_inventario_lote`**: la foto vigente por producto x ubicación x lote. Mismas filas
+  y misma suma que `v_inventario_actual`. Concedida a `intranet_ro` en `24_rol_intranet.sql`.
+
+Lo que hay que saber:
+
+- **La fecha de vencimiento no existe hoy en Odoo.** El módulo `product_expiry` está sin
+  instalar y `stock.lot` no tiene `expiration_date`; `ref`, `note` y `lot_properties` están
+  vacíos. `cargar_lotes` pregunta con `fields_get` y lee el campo solo si existe, así que el
+  día que se instale el módulo y se digiten las fechas la columna se llena sin tocar código.
+  No se deduce del nombre del lote.
+- **`fecha_ingreso = 2026-07-08` no es un ingreso real**: es el día en que se dieron de alta
+  los lotes en Odoo. Medido el 2026-12-03 en producto terminado: 110 lotes y 260.645 unidades.
+- **`creado_en` no es la fecha de fabricación**: es el alta del registro del lote.
+- Aplicar el DDL: el archivo 40 y el `GRANT SELECT ON marts.v_inventario_lote TO intranet_ro`
+  van en la misma transacción. Aplicado en producción el 2026-12-03.
+- Tests en memoria: `python -m unittest tests.test_inventario_lotes`.
