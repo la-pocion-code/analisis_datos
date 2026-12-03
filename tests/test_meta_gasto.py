@@ -226,6 +226,22 @@ class TestElEnrutado(unittest.TestCase):
         gs.assert_not_called()
         self.assertEqual(self._de(df, "CO", "Meta"), [101.0])
 
+    def test_sin_token_lo_dice_y_avisa_si_esta_con_otro_nombre(self):
+        with self.assertLogs(level="INFO") as logs:
+            self._gasto(sm=[fila("CO", "Google", 7)], META_ACCESS_TOKEN=TOKEN)
+        texto = " | ".join(logs.output)
+        self.assertIn("no hay META_TOKEN", texto)
+        self.assertIn("META_ACCESS_TOKEN", texto)
+        self.assertNotIn(TOKEN, texto)
+
+    def test_si_no_tocaba_pedir_nada_no_dice_que_la_api_respondio(self):
+        with self.assertLogs(level="INFO") as logs:
+            df, _, _ = self._gasto(con_sm=False)
+        texto = " | ".join(logs.output)
+        self.assertTrue(df.empty)
+        self.assertIn("no se pidio nada", texto)
+        self.assertNotIn("la API respondio bien", texto)
+
     def test_si_fallan_todas_levanta(self):
         with self.assertRaises(M.ErrorGasto):
             self._gasto(err_meta=["CO/Meta: x", "RD/Meta: x"],

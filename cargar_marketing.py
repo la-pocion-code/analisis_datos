@@ -739,6 +739,14 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
     es_meta = cuentas["plataforma"] == "Meta"
     con_token = bool(os.getenv("META_TOKEN"))
     solo_directo = con_token and os.getenv("META_DIRECTO") == "1"
+    if not con_token:
+        # Solo se mira si EXISTE, nunca se imprime. El 2026-12-03 el token se puso y
+        # la via directa no corrio: sin esta linea, el log no decia por que.
+        otro = [v for v in ("META_ACCESS_TOKEN",) if os.getenv(v)]
+        logging.info("  Meta: no hay META_TOKEN en el entorno de este servicio; Meta "
+                     "va por Supermetrics.%s",
+                     f" Hay {otro[0]}, pero el cargador NO la lee: tiene que "
+                     f"llamarse META_TOKEN." if otro else "")
 
     directas, err_meta = ([], [])
     if con_token:
@@ -781,8 +789,14 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
                         len(errores), len(cuentas), "; ".join(errores[:3]))
 
     if not filas:
-        logging.warning("  [aviso] gasto publicitario: la API respondio bien pero "
-                        "no hay ni una fila en la ventana. Es un vacio legitimo.")
+        if not con_token and not con_supermetrics:
+            # No se le pregunto a nadie: no es un vacio, es que no tocaba.
+            logging.info("  gasto publicitario: en esta corrida no se pidio nada "
+                         "(Supermetrics va cada %d h y no hay META_TOKEN).",
+                         SM_CADA_HORAS)
+        else:
+            logging.warning("  [aviso] gasto publicitario: la API respondio bien pero "
+                            "no hay ni una fila en la ventana. Es un vacio legitimo.")
         return pd.DataFrame()
 
     df = pd.DataFrame(filas)

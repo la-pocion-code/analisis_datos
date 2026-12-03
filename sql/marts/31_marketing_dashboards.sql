@@ -129,12 +129,13 @@ VALUES
     ('RD', 'Rep. Dom.', 'USD', 'es-DO', 'America/Santo_Domingo', 30, TRUE,
      'gid://shopify/Shop/56489836616', NULL, NULL,
      'No tiene TikTok (no hay fila en bi_marketing_cuenta).'),
-    -- Peru nace INACTIVO (2026-12-03) y se activa a mano cuando el sondeo del
-    -- cargador (`_shopify_sondear_inactivos`) diga que su credencial funciona, con
-    -- el GID que ese mismo sondeo escribe en el log. Reporta en PEN, la moneda de
-    -- su tienda, igual que Colombia en COP: asi su venta no necesita tasa.
-    ('PE', 'Perú',      'PEN', 'es-PE', 'America/Lima',          40, FALSE,
-     NULL, NULL, NULL,
+    -- Peru se sembro INACTIVO y se activo el 2026-12-03, cuando el sondeo del
+    -- cargador (`_shopify_sondear_inactivos`) dijo que su credencial funcionaba y
+    -- dio este GID. Un pais nuevo sigue el mismo camino: semilla con FALSE y NULL,
+    -- sondeo, y activacion a mano. Reporta en PEN, la moneda de su tienda, igual
+    -- que Colombia en COP: asi su venta no necesita tasa.
+    ('PE', 'Perú',      'PEN', 'es-PE', 'America/Lima',          40, TRUE,
+     'gid://shopify/Shop/66984149167', NULL, NULL,
      'Tienda lapocionperu.myshopify.com. Sin cuentas de anuncios en el catalogo.')
 ON CONFLICT (pais) DO UPDATE
     SET nombre         = EXCLUDED.nombre,
