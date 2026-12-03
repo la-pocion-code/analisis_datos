@@ -188,6 +188,12 @@ def trm(desde: date, hasta: date) -> pd.DataFrame:
 #: nivel responde 401/403, y eso se propaga como error en vez de como «no hubo
 #: gasto» (ver `ErrorSupermetrics`).
 SM_BASE = "https://api.supermetrics.com/enterprise/v2/query"
+#: Cada cuanto se le pide el gasto. La carga corre cada hora, pero el gasto de
+#: ayer no cambia de hora en hora, y Supermetrics cobra por FILA: pedir la ventana
+#: de 7 dias de 8 cuentas 24 veces al dia agoto la cuota mensual en noviembre de
+#: 2026 (HTTP 429 API_ROW_QUOTA_EXCEEDED) y dejo la hoja sin inversion una semana.
+SM_CADA_HORAS = 6
+MODELO_SM = "marketing_gasto_supermetrics"
 SM_ESPERA_S = 5          # entre sondeos
 SM_MAX_SONDEOS = 60      # 5 min por cuenta; una consulta de 7 dias tarda segundos
 
@@ -223,7 +229,11 @@ CAMPOS_GASTO = {
 }
 
 
-class ErrorSupermetrics(RuntimeError):
+class ErrorGasto(RuntimeError):
+    """Fallo al traer el gasto publicitario, venga de la fuente que venga."""
+
+
+class ErrorSupermetrics(ErrorGasto):
     """
     Fallo de la API, distinto de «esa cuenta no gasto nada esos dias».
 
@@ -365,14 +375,15 @@ def _filas_a_gasto(crudas: list[dict], cuenta, etiqueta: str) -> list[dict]:
     return filas
 
 
-def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
+def _gasto_supermetrics(cuentas: pd.DataFrame, desde: date,
+                        hasta: date) -> tuple[list, list]:
     """
-    Gasto, compras y ROAS auto-reportado de Meta, Google Ads y TikTok, via la
-    Query API de Supermetrics.
+    Gasto, compras y ROAS auto-reportado via la Query API de Supermetrics.
+    Devuelve `(filas, errores)`; quien decide que hacer con los errores es
+    `gasto_publicidad`.
 
-    Una consulta por cuenta (8 hoy: 3 Meta, 3 Google, 2 TikTok). Se hacen por
-    separado y no en una sola porque cada `ds_id` tiene su propio juego de campos
-    y su propio filtro.
+    Una consulta por cuenta. Se hacen por separado y no en una sola porque cada
+    `ds_id` tiene su propio juego de campos y su propio filtro.
 
     ⚠ `filtro` y `ajustes` de `bi_marketing_cuenta` se pasan TAL CUAL. Sin ellos
     las cifras no cuadran con las que marketing usa hoy: Colombia limita Google a
@@ -387,16 +398,15 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date) -> pd.Data
     fallan TODAS se levanta, porque eso no es «no hubo gasto», es que la API o la
     credencial no sirven — y devolver vacio ahi es como nacio este problema.
     """
+    if cuentas.empty:
+        return [], []
     faltan = _falta("SUPERMETRICS_API_KEY")
     if faltan:
         logging.warning(
-            "  [aviso] gasto publicitario: falta %s. Se omiten las %d cuentas; "
-            "el resto de la carga sigue.", ", ".join(faltan), len(cuentas))
-        return pd.DataFrame()
-    if cuentas.empty:
-        logging.warning("  [aviso] gasto publicitario: no hay cuentas activas en "
-                        "marts.bi_marketing_cuenta.")
-        return pd.DataFrame()
+            "  [aviso] gasto publicitario: falta %s. Se omiten las %d cuentas de "
+            "Supermetrics; el resto de la carga sigue.", ", ".join(faltan),
+            len(cuentas))
+        return [], []
 
     import json
 
@@ -460,8 +470,310 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date) -> pd.Data
             logging.warning("      [aviso] %s trae filas pero gasto 0. Si tiene "
                             "`filtro`, puede estar excluyendo todo.", etiqueta)
 
+    return filas, errores
+
+
+# ── Gasto de Meta, DIRECTO por la Marketing API ───────────────────────────────
+
+#: Version de la Marketing API. PINEADA: Meta retira cada version al cabo de ~1
+#: ano, y una retirada rompe la carga sin que nadie haya tocado nada. v25.0 salio
+#: el 2026-02-18 (confirmado en el changelog el 2026-12-03). Se puede subir sin
+#: desplegar con `META_API_VERSION`.
+META_API_VERSION = "v25.0"
+META_BASE = "https://graph.facebook.com"
+
+#: La compra que cuenta. Es la MISMA que se le pedia a Supermetrics
+#: (`offsite_conversions_fb_pixel_purchase` -> «Website purchases»): las compras
+#: del pixel en la web. `purchase` a secas suma ademas las de la app y las de
+#: tienda fisica, y daria otro numero con el mismo nombre.
+META_COMPRA = "offsite_conversion.fb_pixel_purchase"
+
+META_PAGINA = 500
+META_MAX_PAGINAS = 200
+
+
+class ErrorMeta(ErrorGasto):
+    """Fallo de la Marketing API. Su mensaje nunca lleva el token."""
+
+
+def _meta_objetivos(filtro) -> set | None:
+    """
+    Los objetivos de campana que deja pasar el `filtro` del catalogo, o None si la
+    cuenta no filtra.
+
+    El catalogo guarda el filtro en la sintaxis de Supermetrics
+    (`campaignobjective == 'OUTCOME_SALES'`), que es la unica forma que se usa hoy.
+    ⚠⚠ Un filtro que NO se entiende LEVANTA: ignorarlo cargaria toda la inversion de
+    la cuenta bajo el rotulo de «solo campanas de venta», un numero mas grande y
+    perfectamente creible.
+    """
+    import re
+
+    filtro = _dato(filtro)
+    if filtro is None:
+        return None
+    partes = [p.strip() for p in re.split(r"\s+OR\s+|\|\|", str(filtro))]
+    objetivos = set()
+    for parte in partes:
+        m = re.fullmatch(r"campaignobjective\s*==\s*'([A-Z_]+)'", parte)
+        if not m:
+            raise ErrorMeta(f"no se entiende el filtro {filtro!r}: solo se sabe "
+                            f"traducir `campaignobjective == '...'`.")
+        objetivos.add(m.group(1))
+    return objetivos
+
+
+def _meta_pedir(sesion, url: str, params: dict | None, token: str) -> dict:
+    """
+    Una llamada a la Graph API.
+
+    ⚠⚠ El token va en la CABECERA y no en la URL: asi los enlaces `paging.next` que
+    devuelve la API no lo llevan dentro, y un log o un traceback no pueden
+    volcarlo. (Con `access_token=` en la consulta, Meta lo repite en cada `next`.)
+    """
+    r = sesion.get(url, params=params, timeout=120,
+                   headers={"Authorization": f"Bearer {token}"})
+    try:
+        cuerpo = r.json()
+    except ValueError:
+        raise ErrorMeta(f"HTTP {r.status_code}: la respuesta no es JSON") from None
+    error = cuerpo.get("error") if isinstance(cuerpo, dict) else None
+    if r.status_code >= 400 or error:
+        error = error or {}
+        # `message` lo escribe Meta y dice el motivo real (token caducado, sin
+        # permiso sobre la cuenta, campo retirado). Se tapa el token por si acaso.
+        mensaje = str(error.get("message") or "")[:300].replace(token, "***")
+        raise ErrorMeta(f"HTTP {r.status_code} (codigo {error.get('code')}, "
+                        f"{error.get('type')}): {mensaje}")
+    return cuerpo
+
+
+def _meta_insights(sesion, token: str, cuenta_id: str, desde: date,
+                   hasta: date) -> list[dict]:
+    """
+    Las filas diarias de una cuenta, **a nivel de campana**.
+
+    ⚠ A nivel de campana y no de cuenta para poder filtrar por objetivo en Python
+    (`_meta_objetivos`): asi el filtro es el mismo codigo con o sin el, y no depende
+    de que la API acepte filtrar por un campo que su documentacion no garantiza.
+    """
+    import json
+
+    version = os.getenv("META_API_VERSION") or META_API_VERSION
+    url = f"{META_BASE}/{version}/{cuenta_id}/insights"
+    params = {
+        "level": "campaign",
+        "time_increment": 1,
+        "time_range": json.dumps({"since": desde.isoformat(),
+                                  "until": hasta.isoformat()}),
+        "fields": "campaign_id,objective,account_currency,spend,actions,action_values",
+        "limit": META_PAGINA,
+    }
+    filas = []
+    for _ in range(META_MAX_PAGINAS):
+        cuerpo = _meta_pedir(sesion, url, params, token)
+        filas.extend(cuerpo.get("data") or [])
+        siguiente = (cuerpo.get("paging") or {}).get("next")
+        if not siguiente:
+            return filas
+        url, params = siguiente, None       # `next` ya trae toda la consulta
+    raise ErrorMeta(f"{cuenta_id}: mas de {META_MAX_PAGINAS} paginas; algo va mal.")
+
+
+def _meta_accion(lista, tipo: str = META_COMPRA):
+    """El valor de una accion concreta dentro de `actions`/`action_values`."""
+    for a in lista or []:
+        if a.get("action_type") == tipo:
+            return _num(a.get("value"))
+    return None
+
+
+def _meta_a_gasto(crudas: list[dict], cuenta, etiqueta: str) -> list[dict]:
+    """
+    Agrega las filas de campana a un registro por dia, con las columnas de
+    `bi_marketing_gasto_dia`.
+
+    ⚠⚠ **La moneda se coteja contra el catalogo.** `spend` viene en la moneda de la
+    cuenta, y el catalogo dice cual es para poder convertirla. Si no coinciden, el
+    gasto se convertiria con la tasa equivocada (o no se convertiria) sin ningun
+    error — la misma trampa que la tienda de Rep. Dominicana en DOP. Se aborta.
+    """
+    objetivos = _meta_objetivos(cuenta.get("filtro"))
+    monedas = {r.get("account_currency") for r in crudas} - {None}
+    if monedas and monedas != {cuenta["moneda_nativa"]}:
+        raise ErrorMeta(
+            f"{etiqueta}: la cuenta factura en {', '.join(sorted(monedas))} y el "
+            f"catalogo (bi_marketing_cuenta.moneda_nativa) dice "
+            f"{cuenta['moneda_nativa']}. Corrige el catalogo antes de cargar.")
+
+    por_dia = {}
+    for r in crudas:
+        if objetivos is not None and r.get("objective") not in objetivos:
+            continue
+        fecha = pd.to_datetime(r.get("date_start")).date()
+        acc = por_dia.setdefault(fecha, {"gasto": 0.0, "compras": None, "valor": None})
+        acc["gasto"] += _num(r.get("spend")) or 0.0
+        for clave, campo in (("compras", "actions"), ("valor", "action_values")):
+            v = _meta_accion(r.get(campo))
+            if v is not None:
+                acc[clave] = (acc[clave] or 0.0) + v
+
+    return [{
+        "fecha": fecha,
+        "pais": cuenta["pais"],
+        "plataforma": cuenta["plataforma"],
+        "gasto_nativo": v["gasto"],
+        "moneda_nativa": cuenta["moneda_nativa"],
+        "compras_auto": v["compras"],
+        "valor_compras_auto": v["valor"],
+        "roas_auto": (v["valor"] / v["gasto"]
+                      if v["valor"] is not None and v["gasto"] else None),
+    } for fecha, v in sorted(por_dia.items())]
+
+
+def _gasto_meta(cuentas: pd.DataFrame, desde: date, hasta: date) -> tuple[list, list]:
+    """
+    El gasto de las cuentas de Meta, directo por la Marketing API. Devuelve
+    `(filas, errores)`, igual que `_gasto_supermetrics`.
+
+    Existe porque por Supermetrics Meta tenia dos techos que no eran de Meta: el
+    plan solo admite 3 cuentas de Facebook Ads «priorizadas» (Rep. Dominicana
+    llevaba meses en HTTP 500) y una cuota mensual de filas que en noviembre de
+    2026 se agoto y dejo a las ocho cuentas sin cargar.
+
+    ⚠ Hace falta un token de **usuario de sistema** con `ads_read` (`META_TOKEN`).
+    Uno personal caduca a los 60 dias y la carga moriria sola.
+    """
+    if cuentas.empty:
+        return [], []
+    import requests
+
+    token = os.getenv("META_TOKEN")
+    sesion = requests.Session()
+    filas, errores = [], []
+    for _, c in cuentas.iterrows():
+        etiqueta = f"{c['pais']}/{c['plataforma']}"
+        try:
+            crudas = _meta_insights(sesion, token, c["cuenta_id"], desde, hasta)
+            nuevas = _meta_a_gasto(crudas, c, etiqueta)
+        except ErrorMeta as exc:
+            logging.error("  [ERROR] %s (directo): %s", etiqueta, exc)
+            errores.append(f"{etiqueta}: {exc}")
+            continue
+        filas.extend(nuevas)
+        total = sum(f["gasto_nativo"] or 0 for f in nuevas)
+        logging.info("  %-12s %4d dias  %15.2f %s  (Marketing API, %d filas de "
+                     "campana)", etiqueta, len(nuevas), total, c["moneda_nativa"],
+                     len(crudas))
+        if crudas and not nuevas:
+            logging.warning("      [aviso] %s: la cuenta tiene gasto pero su "
+                            "`filtro` de objetivo lo excluye todo.", etiqueta)
+    return filas, errores
+
+
+def _meta_paridad(directas: list, supermetrics: list) -> list[str]:
+    """
+    Compara, cuenta a cuenta, lo que dijo la Marketing API con lo que dijo
+    Supermetrics de los MISMOS dias. Devuelve las diferencias de mas del 1 %.
+
+    Es el control que autoriza a apagar Supermetrics para Meta: mientras este modo
+    este activo, las dos fuentes se piden en la misma corrida y el log dice si
+    cuadran. Solo compara lo que las dos traen; una cuenta que Supermetrics no
+    puede servir no tiene con que compararse.
+    """
+    def _por_cuenta(filas):
+        salida = {}
+        for f in filas:
+            acc = salida.setdefault((f["pais"], f["plataforma"]), {"gasto": 0.0, "compras": 0.0})
+            acc["gasto"] += f["gasto_nativo"] or 0.0
+            acc["compras"] += f["compras_auto"] or 0.0
+        return salida
+
+    a, b = _por_cuenta(directas), _por_cuenta(supermetrics)
+    diferencias = []
+    for clave in sorted(set(a) & set(b)):
+        for medida in ("gasto", "compras"):
+            x, y = a[clave][medida], b[clave][medida]
+            if max(abs(x), abs(y)) and abs(x - y) / max(abs(x), abs(y)) > 0.01:
+                diferencias.append(f"{clave[0]}/{clave[1]} {medida}: directo "
+                                   f"{x:.2f} vs Supermetrics {y:.2f}")
+        logging.info("  paridad %s/%s: gasto %.2f (directo) vs %.2f (Supermetrics); "
+                     "compras %.0f vs %.0f", clave[0], clave[1],
+                     a[clave]["gasto"], b[clave]["gasto"],
+                     a[clave]["compras"], b[clave]["compras"])
+    return diferencias
+
+
+def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
+                     con_supermetrics: bool = True) -> pd.DataFrame:
+    """
+    Gasto, compras y ROAS auto-reportado de todas las cuentas del catalogo.
+
+    Meta va DIRECTO por la Marketing API cuando hay `META_TOKEN`; el resto (Google
+    Ads y TikTok), por Supermetrics. Tres modos, segun el entorno:
+
+    · sin `META_TOKEN`             todo por Supermetrics, como hasta el 2026-12-03.
+    · con `META_TOKEN`             Meta se ESCRIBE de la Marketing API. Mientras
+                                   tanto, cuando toca Supermetrics se le sigue
+                                   pidiendo Meta para dos cosas: que el log diga
+                                   si las dos vias cuadran (`_meta_paridad`) y
+                                   como respaldo de la cuenta que falle directa.
+    · con `META_DIRECTO=1` ademas  a Supermetrics ya no se le pide Meta. Se
+                                   enciende cuando la paridad esta vista, y es lo
+                                   que deja de gastar su cuota.
+
+    ⚠ Para volver atras basta quitar `META_TOKEN`: todo regresa a Supermetrics.
+
+    `con_supermetrics=False` salta Supermetrics en esta corrida (se pide cada 6 h,
+    no cada hora: ver `cargar`).
+
+    ⚠ Un fallo de UNA cuenta no tumba las demas: se registra y se sigue. Pero si
+    fallan TODAS se levanta, porque eso no es «no hubo gasto», es que la API o la
+    credencial no sirven — y devolver vacio ahi es como nacio este problema.
+    """
+    if cuentas.empty:
+        logging.warning("  [aviso] gasto publicitario: no hay cuentas activas en "
+                        "marts.bi_marketing_cuenta.")
+        return pd.DataFrame()
+
+    es_meta = cuentas["plataforma"] == "Meta"
+    con_token = bool(os.getenv("META_TOKEN"))
+    solo_directo = con_token and os.getenv("META_DIRECTO") == "1"
+
+    directas, err_meta = ([], [])
+    if con_token:
+        directas, err_meta = _gasto_meta(cuentas[es_meta], desde, hasta)
+
+    por_sm = cuentas[~es_meta] if solo_directo else cuentas
+    if con_supermetrics:
+        filas_sm, err_sm = _gasto_supermetrics(por_sm, desde, hasta)
+    else:
+        filas_sm, err_sm = [], []
+        logging.info("  Supermetrics: ya se pidio hace menos de %d h; se salta.",
+                     SM_CADA_HORAS)
+
+    def _cuenta(f):
+        return f["pais"], f["plataforma"]
+
+    if not con_token:
+        filas, errores = filas_sm, err_sm
+    else:
+        sm_meta = [f for f in filas_sm if f["plataforma"] == "Meta"]
+        for d in _meta_paridad(directas, sm_meta):
+            logging.warning("  [aviso] Meta NO cuadra entre las dos vias -> %s", d)
+        # Manda la directa. De Supermetrics se queda lo que NO es Meta, y de Meta
+        # solo la cuenta que la directa no pudo traer (respaldo).
+        con_directa = {_cuenta(f) for f in directas}
+        filas = directas + [f for f in filas_sm if _cuenta(f) not in con_directa]
+        # Un error solo cuenta si la cuenta se quedo sin fila por NINGUNA via: que
+        # Supermetrics no sirva a Rep. Dominicana deja de ser noticia el dia que
+        # la directa la trae.
+        con_fila = {_cuenta(f) for f in filas}
+        errores = [e for e in err_meta + err_sm
+                   if tuple(e.split(":")[0].split("/")) not in con_fila]
+
     if errores and not filas:
-        raise ErrorSupermetrics(
+        raise ErrorGasto(
             f"fallaron las {len(errores)} cuentas y no se trajo ni una fila. "
             f"Primer motivo -> {errores[0]}")
     if errores:
@@ -1330,6 +1642,29 @@ def atribucion(paises: pd.DataFrame, desde: date, hasta: date) -> pd.DataFrame:
 
 # ── Orquestacion ──────────────────────────────────────────────────────────────
 
+def _sm_reciente(loader) -> bool:
+    """¿Se le pidio el gasto a Supermetrics hace menos de `SM_CADA_HORAS`?
+
+    Con el reloj de la BASE, no el del contenedor. Ante cualquier duda (sin marca,
+    consulta fallida) responde que no: pedir de mas cuesta filas, no pedir deja la
+    hoja sin inversion."""
+    try:
+        df = loader.consultar(
+            "SELECT actualizado > now() - make_interval(hours => %s) AS reciente "
+            "FROM marts.etl_control WHERE modelo = %s", [SM_CADA_HORAS, MODELO_SM])
+    except Exception:                                       # noqa: BLE001
+        return False
+    return bool(df is not None and not df.empty and df["reciente"].iloc[0])
+
+
+def _sm_marcar(loader) -> None:
+    with loader.get_connection() as conn:
+        conn.cursor().execute(
+            "INSERT INTO marts.etl_control (modelo, actualizado) VALUES (%s, now()) "
+            "ON CONFLICT (modelo) DO UPDATE SET actualizado = now()", (MODELO_SM,))
+        conn.commit()
+
+
 def _escribir(loader, df, tabla, pk, resumen, seco):
     """Escribe una tabla de aterrizaje. Un fallo no aborta las demas."""
     if df is None or df.empty:
@@ -1380,12 +1715,16 @@ def cargar(desde: str | None = None, solo_trm: bool = False,
     logging.info("Config: %d paises activos, %d cuentas de publicidad",
                  len(paises), len(cuentas))
 
-    # 2) Gasto publicitario.
+    # 2) Gasto publicitario. Supermetrics solo cada `SM_CADA_HORAS` en la corrida
+    #    normal; un backfill (`desde`) lo pide siempre.
     if not solo_shopify:
+        con_sm = bool(desde) or not _sm_reciente(loader)
         try:
-            _escribir(loader, gasto_publicidad(cuentas, d0, d1),
+            _escribir(loader, gasto_publicidad(cuentas, d0, d1, con_supermetrics=con_sm),
                       "bi_marketing_gasto_dia",
                       pk=["fecha", "pais", "plataforma"], resumen=resumen, seco=seco)
+            if con_sm and not seco and resumen[-1][2] == "OK":
+                _sm_marcar(loader)
         except Exception as exc:                            # noqa: BLE001
             logging.error("gasto: %s", exc)
             resumen.append(("bi_marketing_gasto_dia", 0, f"ERROR {exc}"))
