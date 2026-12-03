@@ -74,6 +74,43 @@ class TestLaMonedaDeLaTienda(unittest.TestCase):
         self.assertEqual([(f["canal"], f["moneda"]) for f in filas], [("Google", "DOP")])
 
 
+class TestElImpuestoNoSeCuentaDosVeces(unittest.TestCase):
+    """
+    Con «los precios incluyen impuestos» el subtotal de Shopify YA lleva el
+    impuesto. Guardarlo como neto y sumarle el impuesto encima lo contaba dos
+    veces: +3,6 % en Colombia en agosto de 2026, +10,4 % en noviembre.
+    """
+    CO = {"pais": "CO", "moneda_reporte": "COP", "timezone": "America/Bogota"}
+
+    def _dia(self, incluido):
+        n = pedido("2026-08-10T15:00:00Z", "119000.00", "COP", impuesto="19000.00")
+        n["taxesIncluded"] = incluido
+        filas, _ = M._shopify_a_dias([n], self.CO, "CO/Shopify", "COP")
+        return filas[0]
+
+    def test_con_precios_que_incluyen_impuestos_el_neto_es_el_subtotal_menos_el_impuesto(self):
+        f = self._dia(True)
+        self.assertEqual((f["venta_neta"], f["impuestos"]), (100000.0, 19000.0))
+        # Lo que publica la MV (neta + impuestos) es lo que pago el cliente.
+        self.assertEqual(f["venta_neta"] + f["impuestos"], 119000.0)
+
+    def test_con_precios_sin_impuestos_el_subtotal_ya_es_el_neto(self):
+        f = self._dia(False)
+        self.assertEqual((f["venta_neta"], f["impuestos"]), (119000.0, 19000.0))
+
+    def test_la_atribucion_usa_la_misma_regla(self):
+        n = pedido("2026-08-10T15:00:00Z", "119000.00", "COP", impuesto="19000.00")
+        n["taxesIncluded"] = True
+        n["customerJourneySummary"] = {"lastVisit": {
+            "landingPage": "https://x/?gclid=abc", "referrerUrl": None,
+            "utmParameters": None}}
+        filas = M._shopify_a_canales([n], self.CO, True, "COP")
+        self.assertEqual(filas[0]["venta_atribuida"], 119000.0)
+
+    def test_la_consulta_pide_el_campo(self):
+        self.assertIn("taxesIncluded", M.Q_SHOPIFY_PEDIDOS)
+
+
 class TestLosDiasEnCero(unittest.TestCase):
     HOY = date(2026, 12, 2)
 

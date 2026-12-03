@@ -713,6 +713,7 @@ query($cursor: String, $filtro: String!) {
       createdAt
       test
       cancelledAt
+      taxesIncluded
       currentSubtotalPriceSet { shopMoney { amount currencyCode } }
       currentTotalTaxSet      { shopMoney { amount } }
       %s
@@ -846,6 +847,37 @@ def _shopify_pedidos(sesion, dominio, token, filtro, etiqueta) -> tuple[list, bo
             raise ErrorShopify(f"{etiqueta}: `hasNextPage` es true y no hay cursor.")
 
 
+def _shopify_importes(n: dict) -> tuple[float, float]:
+    """
+    `(venta sin impuestos, impuestos)` de un pedido.
+
+    ⚠⚠ **`currentSubtotalPriceSet` YA INCLUYE el impuesto cuando la tienda tiene
+    «los precios incluyen impuestos»** (`taxesIncluded`), y las tres tiendas lo
+    tienen. Hasta el 2026-12-03 se guardaba el subtotal como «venta neta» y la MV
+    le sumaba el impuesto encima: **el impuesto contado dos veces**. Lo delato la
+    primera carga historica — el impuesto de Rep. Dominicana salia el 15,25 % del
+    «neto» todos los meses, que es exactamente 18/118: un ITBIS del 18 % que ya
+    estaba dentro. En Colombia inflaba agosto de 983,4 M a 1.018,7 M (+3,6 %) y
+    noviembre un 10,4 %.
+
+    Con precios que incluyen impuestos el neto es el subtotal MENOS el impuesto, y
+    asi `neta + impuestos` (la «venta» de la hoja) vuelve a ser el subtotal, que es
+    lo que el cliente pago por los productos. Con precios sin impuestos el subtotal
+    ya es el neto y no se toca.
+
+    ⚠ `currentTotalTaxSet` incluye el impuesto del ENVIO y el subtotal no lleva
+    envio: en una tienda que cobre flete gravado, el neto queda corto en ese
+    impuesto. La suma de los dos —lo que se publica— sigue siendo exacta.
+    """
+    subtotal = _num((((n.get("currentSubtotalPriceSet") or {})
+                      .get("shopMoney") or {}).get("amount"))) or 0.0
+    impuesto = _num((((n.get("currentTotalTaxSet") or {})
+                      .get("shopMoney") or {}).get("amount"))) or 0.0
+    if n.get("taxesIncluded"):
+        return subtotal - impuesto, impuesto
+    return subtotal, impuesto
+
+
 def _shopify_moneda(nodos: list, moneda_tienda: str | None, etiqueta: str) -> str | None:
     """
     La moneda en la que vienen los importes, comprobada pedido a pedido.
@@ -930,10 +962,7 @@ def _shopify_a_dias(nodos: list, pais, etiqueta: str,
             cancelados += 1
             continue
 
-        neta = _num((((n.get("currentSubtotalPriceSet") or {})
-                      .get("shopMoney") or {}).get("amount")))
-        impuesto = _num((((n.get("currentTotalTaxSet") or {})
-                          .get("shopMoney") or {}).get("amount")))
+        neta, impuesto = _shopify_importes(n)
 
         acc = por_dia.setdefault(dia, {"venta_neta": 0.0, "impuestos": 0.0,
                                        "pedidos": 0})
@@ -1238,10 +1267,7 @@ def _shopify_a_canales(nodos: list, pais, con_journey: bool,
             continue
 
         dia = pd.Timestamp(n["createdAt"]).tz_convert(tz).date()
-        neta = _num((((n.get("currentSubtotalPriceSet") or {})
-                      .get("shopMoney") or {}).get("amount"))) or 0.0
-        impuesto = _num((((n.get("currentTotalTaxSet") or {})
-                          .get("shopMoney") or {}).get("amount"))) or 0.0
+        neta, impuesto = _shopify_importes(n)
 
         acc = acumulado.setdefault((dia, canal),
                                    {"venta_atribuida": 0.0, "pedidos_atribuidos": 0})
