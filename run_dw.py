@@ -153,6 +153,16 @@ def main(conn):
         except Exception:
             logging.exception("Fallo en la carga de cuentas clave desde la intranet")
 
+    # 2d) LA ZONA DE CADA DEPARTAMENTO: desde el 2026-12-05 se edita en la intranet y se
+    #     copia a `marts.map_zona`. En CADA tick (son decenas de filas y una petición),
+    #     ANTES del refresco. Sin las variables del puente no hace nada, y nunca vacía
+    #     la tabla. ⚠ Import perezoso y sin tocar `ok`, como cuentas clave.
+    try:
+        import cargar_zonas_intranet
+        cargar_zonas_intranet.cargar()
+    except Exception:
+        logging.exception("Fallo en la carga de zonas desde la intranet")
+
     # 3) Refresco de las vistas materializadas que leen los dashboards de la
     #    intranet. Va AL FINAL para que recoja también lo que trajo el rebuild.
     #    Envuelto en try/except: si un tablero no se puede refrescar, el ETL

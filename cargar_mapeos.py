@@ -101,10 +101,17 @@ def cargar_mapeos():
     loader = DBLoader()
 
     # 1) ZONA general: DEPARTAMENTO + CATEGORÍA -> zona
-    zonas = dl.read_excel(DRIVE_IDS["zonas"])
-    _recargar(loader, _norm(zonas, {"DEPARTAMENTO": "departamento", "CATEGORÍA": "categoria",
-                                    "zona": "zona"}),
-              "map_zona", ["departamento", "categoria"])
+    #    ⚠ Desde el 2026-12-05 la fuente de `map_zona` es la INTRANET (Tableros -> Grupos de
+    #    ventas -> Zonas) y la copia `cargar_zonas_intranet.py` en cada tick. Con el puente
+    #    encendido NO se carga desde el Excel: lo pisaría con una tabla que ya nadie mantiene.
+    import cargar_zonas_intranet
+    if cargar_zonas_intranet.puente_configurado():
+        logging.info("  map_zona: la mantiene la intranet; no se carga desde el Excel")
+    else:
+        zonas = dl.read_excel(DRIVE_IDS["zonas"])
+        _recargar(loader, _norm(zonas, {"DEPARTAMENTO": "departamento",
+                                        "CATEGORÍA": "categoria", "zona": "zona"}),
+                  "map_zona", ["departamento", "categoria"])
 
     # 2) ZONA Cundinamarca: DEPARTAMENTO + CIUDAD + CATEGORÍA -> zona
     cundi = dl.read_excel(DRIVE_IDS["zonas_cundinamarca"])
