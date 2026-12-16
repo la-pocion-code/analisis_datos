@@ -90,7 +90,7 @@ COMMENT ON TABLE marts.bi_mv_refresh IS
 -- Cardinalidad medida: ~176.979 filas (vs 910.423 de origen).
 -- Sin `componente_id` a propósito: el producto es lo que multiplica las filas y
 -- para la línea de tiempo no se necesita. Para desglosar por producto está
--- mv_ventas_mes.
+-- mv_ventas_mes, que desde el 2026-12-16 también lleva el día (`fecha`).
 -- ════════════════════════════════════════════════════════════════════════════
 DROP MATERIALIZED VIEW IF EXISTS marts.mv_ventas_dia CASCADE;
 
@@ -145,8 +145,25 @@ COMMENT ON MATERIALIZED VIEW marts.mv_ventas_dia IS
 
 -- ════════════════════════════════════════════════════════════════════════════
 -- mv_ventas_mes — DESGLOSES (por cliente, producto, vendedor, categoría, país)
--- Grano: mes × empresa × tercero × vendedor × componente × categoría × país × equipo
--- Cardinalidad medida: ~851.515 filas. Casi las mismas que el origen (910k)
+-- Grano: DÍA × empresa × tercero × vendedor × componente × categoría × país × equipo
+-- (desde el 2026-12-16; antes, mes × …).
+--
+-- ⚠⚠ SE LLAMA «mes» Y SU GRANO ES EL DÍA. El nombre se conserva porque lo leen ~90
+-- consultas de la intranet, el portal B2B y los correos, y ninguna cambia: todas suman
+-- sobre `fecha_mes`/`periodo_aaaamm`/`anio`. La columna `fecha` entró porque la venta
+-- DIARIA por producto o línea no existía en ningún objeto concedido a la intranet:
+-- `mv_ventas_dia` tiene día y no producto, y esta tenía producto y no día.
+-- Medido el 2026-12-16: 1.032.154 → 1.052.641 filas (+2 %), porque un mismo cliente casi
+-- nunca compra el mismo producto dos días del mismo mes. Una MV aparte (día × producto
+-- sin cliente) habría costado ~15 s más en CADA tick y no podría filtrar por cliente,
+-- ciudad, zona ni responsable.
+-- ⚠ Lo único que se mueve: lo que cuenta CELDAS con signo en vez de sumar. Las «celdas
+-- negativas» de 2026 pasan de −382,09 MM a −382,40 MM (panel `iva-y-devoluciones`), que
+-- ya era una aproximación: las devoluciones exactas son `mv_ventas_devoluciones_mes`.
+-- ⚠ Para cambiar el DDL SIN dejar los tableros sin vista, no ejecutar este archivo a
+-- secas: `migrar_ventas_mes_con_dia.py` construye al lado, compara e intercambia.
+--
+-- Cardinalidad medida (2026-07, grano mes): ~851.515 filas. Casi las mismas que el origen (910k)
 -- porque `tercero_id` tiene 120.789 valores distintos: agrupar por cliente y
 -- producto NO colapsa mucho. La ganancia NO está en reducir filas, está en
 -- **dejar de recalcular la cadena de 3 vistas anidadas** en cada consulta: se
@@ -158,6 +175,7 @@ DROP MATERIALIZED VIEW IF EXISTS marts.mv_ventas_mes CASCADE;
 CREATE MATERIALIZED VIEW marts.mv_ventas_mes AS
 SELECT
     -- ── atribución por fecha de VENTA ──
+    v.fecha_venta                                                     AS fecha,
     date_trunc('month', v.fecha_venta)::DATE                          AS fecha_mes,
     (EXTRACT(YEAR FROM v.fecha_venta) * 100
      + EXTRACT(MONTH FROM v.fecha_venta))::INTEGER                    AS periodo_aaaamm,
@@ -218,13 +236,14 @@ SELECT
     COUNT(DISTINCT v.factura_id)                                      AS facturas  -- ⚠ NO aditivo
 FROM marts.v_ventas_bi v
 WHERE v.fecha_venta IS NOT NULL
-GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16;
 
 CREATE UNIQUE INDEX ux_mv_ventas_mes
-    ON marts.mv_ventas_mes (periodo_aaaamm, periodo_factura_aaaamm, empresa_id,
+    ON marts.mv_ventas_mes (fecha, periodo_factura_aaaamm, empresa_id,
                             tercero_id, vendedor_id, componente_id,
                             categoria, pais, equipo);
 
+CREATE INDEX ix_mv_ventas_mes_fecha      ON marts.mv_ventas_mes (fecha);
 CREATE INDEX ix_mv_ventas_mes_periodo    ON marts.mv_ventas_mes (periodo_aaaamm);
 CREATE INDEX ix_mv_ventas_mes_per_fact   ON marts.mv_ventas_mes (periodo_factura_aaaamm);
 CREATE INDEX ix_mv_ventas_mes_anio       ON marts.mv_ventas_mes (anio);
@@ -237,7 +256,7 @@ CREATE INDEX ix_mv_ventas_mes_vendedor   ON marts.mv_ventas_mes (vendedor_id);
 CREATE INDEX ix_mv_ventas_mes_categoria  ON marts.mv_ventas_mes (categoria);
 
 COMMENT ON MATERIALIZED VIEW marts.mv_ventas_mes IS
-  'Ventas al grano mes × empresa × cliente × vendedor × producto(componente) × '
+  'Ventas al grano DÍA (`fecha`) × empresa × cliente × vendedor × producto(componente) × '
   'categoría × país × equipo. Base de los desgloses y top-N de la hoja Ventas. '
   'Las TRES lecturas del mismo dinero: `venta` = base (sin impuestos), '
   '`venta_con_iva` = base + IVA (lo que dice la factura, y el IVA es su resta) y '

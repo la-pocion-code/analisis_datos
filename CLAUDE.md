@@ -566,7 +566,9 @@ definidos por el admin). **Contrato de datos completo:
 - **`sql/marts/23_mv_dashboards.sql`** (fase 1 = hoja **Ventas**): `mv_ventas_dia` (176.979 filas,
   series temporales), `mv_ventas_mes` (851.515, desgloses y top-N — incluye producto y, desde el
   2026-08-21/24, **las tres lecturas del dinero: `venta`, `venta_con_iva` y
-  `venta_total_factura`**),
+  `venta_total_factura`**, y desde el **2026-12-16 el DÍA en `fecha`**: se llama «mes» y su grano es
+  el día, 1.052.987 filas. ⚠⚠ Para cambiar su DDL sin cortar los tableros,
+  `migrar_ventas_mes_con_dia.py`, no el `23` a secas),
   `mv_ventas_kpi_mes` (296, conteos DISTINTOS: facturas/clientes/líneas), `mv_presupuesto_mes` (347,
   tipa `bi_presupuesto` que es todo `VARCHAR`) y **`mv_ventas_presupuesto_mes`** (360, ventas vs
   presupuesto por **mes × categoría**). Cada una con **índice ÚNICO** (lo exige

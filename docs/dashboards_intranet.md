@@ -69,10 +69,21 @@ Permisos: [`sql/marts/24_rol_intranet.sql`](../sql/marts/24_rol_intranet.sql).
 
 ### Vistas materializadas
 
+> ⚠⚠ **`mv_ventas_mes` se llama «mes» y desde el 2026-12-16 su grano es el DÍA.** La venta
+> diaria por producto o línea no existía en ningún objeto concedido a la intranet
+> (`mv_ventas_dia` tiene día y no producto) y negocio la pidió para comparar dos promociones.
+> Crece un 2 % (1.032.695 → 1.052.987 filas) porque un cliente casi nunca compra el mismo
+> producto dos días del mismo mes; una vista aparte costaría ~15 s más por tick y no podría
+> filtrar por cliente. Nadie tuvo que cambiar: todos suman sobre `fecha_mes`/`periodo_aaaamm`.
+> **Cómo se cambia el DDL de esta vista sin cortar los tableros:**
+> `python migrar_ventas_mes_con_dia.py` construye al lado, compara al céntimo e intercambia el
+> nombre (`--revertir` vuelve atrás; `--limpiar` borra la anterior). Ejecutar el `23` a secas
+> hace `DROP … CASCADE` y se lleva `mv_ventas_presupuesto_mes` y `mv_clientes_geo_mes`.
+
 | Objeto | Grano | Filas | Para qué |
 |---|---|---|---|
 | `marts.mv_ventas_dia` | fecha × empresa × cliente × vendedor × categoría × país × equipo | 176.979 | series temporales (evolución diaria, MTD, acumulados) |
-| `marts.mv_ventas_mes` | mes × empresa × cliente × vendedor × **producto** × categoría × país × equipo | 851.515 | desgloses y top-N (cliente, producto, vendedor, categoría, país) |
+| `marts.mv_ventas_mes` | **día** (`fecha`) × empresa × cliente × vendedor × **producto** × categoría × país × equipo | 1.052.987 (2026-12-16) | desgloses y top-N (cliente, producto, vendedor, categoría, país), por mes **y por día** |
 | `marts.mv_ventas_kpi_mes` | mes × empresa × categoría | 296 | conteos **distintos**: facturas, clientes, líneas |
 | `marts.mv_presupuesto_mes` | mes × cliente × canal × zona × ejecutiva × **nivel** | 347 | presupuesto comercial tipado |
 | `marts.mv_ventas_presupuesto_mes` | mes × **categoría** | 360 | **ventas vs presupuesto** (cumplimiento) |
