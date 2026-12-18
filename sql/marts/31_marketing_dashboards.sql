@@ -206,7 +206,14 @@ VALUES
     -- (trampa 3): la intranet la lee para no ofrecer una plataforma inexistente.
     ('RD', 'Meta',   'act_501263635883432', 'USD', 'FA',
      'campaignobjective == ''OUTCOME_SALES''', NULL, TRUE, NULL),
-    ('RD', 'Google', '1264483933',          'USD', 'AW',  NULL, NULL, TRUE, NULL)
+    ('RD', 'Google', '1264483933',          'USD', 'AW',  NULL, NULL, TRUE, NULL),
+    -- Pinterest (2026-12-18). Va DIRECTO por su API (`_gasto_pinterest`), sin
+    -- Supermetrics, asi que no lleva `ds_id`. Nace INACTIVA y se activa a mano
+    -- cuando el sondeo del cargador (`_pinterest_sondear_inactivas`) diga que la
+    -- credencial lee sus analiticas y en que moneda factura. La cuenta y la moneda
+    -- salen del tracker de marketing, que la cargaba a mano.
+    ('CO', 'Pinterest', '549770889596',     'COP', NULL,  NULL, NULL, FALSE,
+     'Directo por la API v5 (client credentials). La API sincrona solo da 90 dias.')
 ON CONFLICT (pais, plataforma) DO UPDATE
     SET cuenta_id     = EXCLUDED.cuenta_id,
         moneda_nativa = EXCLUDED.moneda_nativa,

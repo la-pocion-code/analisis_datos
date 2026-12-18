@@ -704,6 +704,266 @@ def _meta_paridad(directas: list, supermetrics: list) -> list[str]:
     return diferencias
 
 
+# ── Gasto de Pinterest, DIRECTO por su API v5 ────────────────────────────────
+
+PINTEREST_BASE = "https://api.pinterest.com/v5"
+
+#: Las tres columnas que se piden. Son las mismas que el tracker de marketing le
+#: pedia a Supermetrics (`cost`, `total_web_checkout`, `total_web_checkout_value`):
+#: el gasto y los checkouts WEB del tag de Pinterest en la tienda, con su valor.
+#: Nombres del enum `ReportingColumnSync` de la especificacion OpenAPI oficial
+#: (pinterest/api-description, leida el 2026-12-18).
+#: ⚠ «MICRO_DOLLAR» NO quiere decir dolares: la especificacion dice que vienen en
+#: micro-unidades de la moneda del anunciante. Por eso se coteja la moneda.
+PINTEREST_COL_GASTO = "SPEND_IN_MICRO_DOLLAR"
+PINTEREST_COL_COMPRAS = "TOTAL_WEB_CHECKOUT"
+PINTEREST_COL_VALOR = "TOTAL_WEB_CHECKOUT_VALUE_IN_MICRO_DOLLAR"
+
+#: El endpoint sincrono de analiticas no da mas de 90 dias hacia atras (en UTC).
+#: Se deja un dia de margen. Lo anterior solo sale por los informes asincronos.
+PINTEREST_DIAS_ATRAS = 89
+
+_PINTEREST_TOKEN: dict = {}
+
+
+class ErrorPinterest(ErrorGasto):
+    """Fallo de la API de Pinterest. Su mensaje nunca lleva el secreto ni el token."""
+
+
+def _pinterest_credencial() -> tuple:
+    return os.getenv("PINTEREST_APP_ID"), os.getenv("PINTEREST_APP_SECRET")
+
+
+def _pinterest_token(sesion) -> str:
+    """
+    Un token de la app por «client credentials», cacheado en el proceso.
+
+    ⚠⚠ **No hay OAuth con persona ni refresh token, y es a proposito.** El flujo
+    normal de Pinterest da un refresh token que caduca a los 60 dias y se renueva en
+    cada uso: no podria vivir en una variable de Railway. «Client credentials» da un
+    token de 30 dias a partir del ID y el secreto de la app, como el canje de
+    Shopify, y la especificacion lo admite en las dos operaciones que se usan aqui
+    (`ad_accounts/get` y `ad_account/analytics`, scope `ads:read`). Condicion de
+    Pinterest: la cuenta dueña de la app tiene que tener verificacion en dos pasos.
+    """
+    app_id, secreto = _pinterest_credencial()
+    if _PINTEREST_TOKEN.get("app_id") == app_id and _PINTEREST_TOKEN.get("token"):
+        return _PINTEREST_TOKEN["token"]
+    r = sesion.post(f"{PINTEREST_BASE}/oauth/token", auth=(app_id, secreto),
+                    data={"grant_type": "client_credentials", "scope": "ads:read"},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    timeout=60)
+    # Primero se tapa y luego se recorta: al reves, medio secreto quedaria en el log.
+    texto = (r.text or "").replace(secreto, "***")[:300]
+    if r.status_code >= 400:
+        pista = (" Pinterest exige verificacion en dos pasos en la cuenta dueña de la "
+                 "app para este tipo de acceso." if r.status_code in (400, 401, 403)
+                 else "")
+        raise ErrorPinterest(f"canje del token: HTTP {r.status_code} - {texto}.{pista}")
+    try:
+        datos = r.json()
+    except ValueError:
+        raise ErrorPinterest(f"canje del token: la respuesta no es JSON: {texto}") from None
+    token = datos.get("access_token")
+    if not token:
+        raise ErrorPinterest(f"canje del token: respondio sin `access_token`: {texto}")
+    alcance = str(datos.get("scope") or "")
+    if alcance and "ads:read" not in alcance:
+        raise ErrorPinterest(f"el token no trae `ads:read` (trae: {alcance}). La app "
+                             f"necesita acceso de lectura de anuncios.")
+    _PINTEREST_TOKEN.update(app_id=app_id, token=token)
+    logging.info("  Pinterest: token canjeado (client credentials).")
+    return token
+
+
+def _pinterest_pedir(sesion, token: str, ruta: str, params: dict | None = None):
+    """Una llamada GET a la API. El token va en la cabecera, nunca en la URL."""
+    r = sesion.get(f"{PINTEREST_BASE}{ruta}", params=params, timeout=120,
+                   headers={"Authorization": f"Bearer {token}"})
+    try:
+        cuerpo = r.json()
+    except ValueError:
+        raise ErrorPinterest(f"{ruta}: HTTP {r.status_code}, la respuesta no es JSON") from None
+    if r.status_code >= 400:
+        cuerpo = cuerpo if isinstance(cuerpo, dict) else {}
+        mensaje = str(cuerpo.get("message") or "")[:300].replace(token, "***")
+        raise ErrorPinterest(f"{ruta}: HTTP {r.status_code} (codigo {cuerpo.get('code')}): "
+                             f"{mensaje}")
+    return cuerpo
+
+
+def _micro(valor):
+    """Micro-unidades a unidades, o None. Nunca 0 por defecto."""
+    n = _num(valor)
+    return None if n is None else n / 1_000_000
+
+
+def _pinterest_a_gasto(crudas, cuenta, etiqueta: str) -> list[dict]:
+    """
+    Las filas diarias de la API a las columnas de `bi_marketing_gasto_dia`.
+
+    ⚠ «Si una columna no tiene valor, puede no venir» (especificacion): una columna
+    ausente es None, no 0 — un dia sin el dato no es un dia sin gasto.
+    ⚠ Una fila sin `DATE` levanta: con `granularity=DAY` siempre viene, y sin ella el
+    importe no se puede poner en ningun dia (sumarlo a otro inventaria un pico).
+    """
+    if not isinstance(crudas, list):
+        raise ErrorPinterest(f"{etiqueta}: las analiticas no vinieron como lista "
+                             f"({type(crudas).__name__}).")
+    por_dia = {}
+    for r in crudas:
+        if not r.get("DATE"):
+            raise ErrorPinterest(f"{etiqueta}: una fila de analiticas sin DATE "
+                                 f"({sorted(r)[:6]}).")
+        fecha = pd.to_datetime(r["DATE"]).date()
+        acc = por_dia.setdefault(fecha, {"gasto": None, "compras": None, "valor": None})
+        for clave, valor in (("gasto", _micro(r.get(PINTEREST_COL_GASTO))),
+                             ("compras", _num(r.get(PINTEREST_COL_COMPRAS))),
+                             ("valor", _micro(r.get(PINTEREST_COL_VALOR)))):
+            if valor is not None:
+                acc[clave] = (acc[clave] or 0.0) + valor
+    return [{
+        "fecha": fecha,
+        "pais": cuenta["pais"],
+        "plataforma": cuenta["plataforma"],
+        "gasto_nativo": v["gasto"],
+        "moneda_nativa": cuenta["moneda_nativa"],
+        "compras_auto": v["compras"],
+        "valor_compras_auto": v["valor"],
+        "roas_auto": (v["valor"] / v["gasto"]
+                      if v["valor"] is not None and v["gasto"] else None),
+    } for fecha, v in sorted(por_dia.items())]
+
+
+def _pinterest_moneda(sesion, token: str, cuenta, etiqueta: str) -> str | None:
+    """La moneda de la cuenta publicitaria, cotejada contra el catalogo."""
+    info = _pinterest_pedir(sesion, token, f"/ad_accounts/{cuenta['cuenta_id']}") or {}
+    moneda = info.get("currency")
+    if moneda and moneda != cuenta["moneda_nativa"]:
+        raise ErrorPinterest(
+            f"{etiqueta}: la cuenta factura en {moneda} y el catalogo "
+            f"(bi_marketing_cuenta.moneda_nativa) dice {cuenta['moneda_nativa']}. "
+            f"Corrige el catalogo antes de cargar.")
+    return moneda
+
+
+def _pinterest_analiticas(sesion, token: str, cuenta_id: str, desde: date,
+                          hasta: date):
+    return _pinterest_pedir(sesion, token, f"/ad_accounts/{cuenta_id}/analytics", {
+        "start_date": desde.isoformat(),
+        "end_date": hasta.isoformat(),
+        "columns": ",".join([PINTEREST_COL_GASTO, PINTEREST_COL_COMPRAS,
+                             PINTEREST_COL_VALOR]),
+        "granularity": "DAY",
+        # Los dias de la cuenta (Bogota), no los de UTC, que es el defecto: si no,
+        # el gasto de la noche cae en el dia siguiente y los dias no cuadran.
+        "reporting_timezone": "AD_ACCOUNT_TIME_ZONE",
+    })
+
+
+def _gasto_pinterest(cuentas: pd.DataFrame, desde: date, hasta: date,
+                     hoy: date | None = None) -> tuple[list, list]:
+    """
+    El gasto de las cuentas de Pinterest, directo por su API. Devuelve `(filas,
+    errores)`, igual que `_gasto_meta`.
+
+    Hasta el 2026-12-18 Pinterest no estaba en el cargador: el tracker de marketing
+    lo cargaba a mano en el navegador de quien lo usaba, y la hoja no lo tenia.
+
+    ⚠ Sin credencial, cada cuenta ACTIVA cuenta como error, no como vacio: una
+    plataforma activa sin filas se lee como «no se invirtio», que es falso.
+    ⚠ El endpoint no da mas de 90 dias hacia atras: un `desde` anterior se recorta
+    y se dice.
+    """
+    if cuentas.empty:
+        return [], []
+    app_id, secreto = _pinterest_credencial()
+    if not (app_id and secreto):
+        return [], [f"{c['pais']}/{c['plataforma']}: faltan PINTEREST_APP_ID y "
+                    f"PINTEREST_APP_SECRET en el entorno" for _, c in cuentas.iterrows()]
+    piso = (hoy or date.today()) - timedelta(days=PINTEREST_DIAS_ATRAS)
+    if desde < piso:
+        logging.info("  Pinterest: la API no da mas de 90 dias; se pide desde %s en "
+                     "vez de %s.", piso, desde)
+        desde = piso
+    if desde > hasta:
+        return [], []
+
+    import requests
+
+    sesion = requests.Session()
+    try:
+        token = _pinterest_token(sesion)
+    except ErrorPinterest as exc:
+        logging.error("  [ERROR] Pinterest: %s", exc)
+        return [], [f"{c['pais']}/{c['plataforma']}: {exc}" for _, c in cuentas.iterrows()]
+
+    filas, errores = [], []
+    for _, c in cuentas.iterrows():
+        etiqueta = f"{c['pais']}/{c['plataforma']}"
+        try:
+            _pinterest_moneda(sesion, token, c, etiqueta)
+            nuevas = _pinterest_a_gasto(
+                _pinterest_analiticas(sesion, token, c["cuenta_id"], desde, hasta),
+                c, etiqueta)
+        except ErrorPinterest as exc:
+            logging.error("  [ERROR] %s: %s", etiqueta, exc)
+            errores.append(f"{etiqueta}: {exc}")
+            continue
+        filas.extend(nuevas)
+        total = sum(f["gasto_nativo"] or 0 for f in nuevas)
+        logging.info("  %-12s %4d dias  %15.2f %s  (API de Pinterest)", etiqueta,
+                     len(nuevas), total, c["moneda_nativa"])
+    return filas, errores
+
+
+def _pinterest_sondear_inactivas(loader) -> list[dict]:
+    """
+    Prueba la credencial contra las cuentas de Pinterest INACTIVAS y dice en el log
+    si se pueden activar. No escribe nada.
+
+    Mismo motivo que `_shopify_sondear_inactivos`: activar una cuenta cuya
+    credencial no sirve la deja en la hoja como «sin inversion». Esto comprueba las
+    dos cosas que pueden fallar sin que se vea en la pantalla de Pinterest: que el
+    acceso Trial lea las analiticas de una cuenta real, y la moneda.
+    """
+    if not all(_pinterest_credencial()):
+        return []
+    df = loader.consultar(
+        "SELECT pais, plataforma, cuenta_id, moneda_nativa "
+        "FROM marts.bi_marketing_cuenta WHERE plataforma = 'Pinterest' AND NOT activo")
+    if df is None or df.empty:
+        return []
+
+    import requests
+
+    sesion = requests.Session()
+    ayer = date.today() - timedelta(days=1)
+    salida = []
+    for _, c in df.iterrows():
+        etiqueta = f"{c['pais']}/Pinterest (inactiva)"
+        try:
+            token = _pinterest_token(sesion)
+            info = _pinterest_pedir(sesion, token, f"/ad_accounts/{c['cuenta_id']}") or {}
+            filas = _pinterest_a_gasto(
+                _pinterest_analiticas(sesion, token, c["cuenta_id"],
+                                      ayer - timedelta(days=6), ayer), c, etiqueta)
+        except ErrorPinterest as exc:
+            logging.warning("  [aviso] %s: la credencial NO sirve todavia, asi que NO "
+                            "hay que activarla: %s", etiqueta, exc)
+            continue
+        moneda = info.get("currency")
+        gasto = sum(f["gasto_nativo"] or 0 for f in filas)
+        salida.append({"pais": c["pais"], "cuenta_id": c["cuenta_id"],
+                       "moneda": moneda, "dias": len(filas), "gasto": gasto})
+        logging.info("  %s: la credencial funciona. Cuenta «%s», moneda %s (catalogo "
+                     "%s); ultimos 7 dias: %d dias con fila, gasto %.2f.%s", etiqueta,
+                     info.get("name"), moneda, c["moneda_nativa"], len(filas), gasto,
+                     "" if moneda in (None, c["moneda_nativa"])
+                     else " -> CORREGIR moneda_nativa antes de activarla")
+    return salida
+
+
 def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
                      con_supermetrics: bool = True) -> pd.DataFrame:
     """
@@ -742,6 +1002,9 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
         return pd.DataFrame()
 
     es_meta = cuentas["plataforma"] == "Meta"
+    # Pinterest va SIEMPRE directo: nunca se le pide a Supermetrics (su `ds_id`
+    # no tiene mapa de campos y daria error en cada corrida).
+    es_pinterest = cuentas["plataforma"] == "Pinterest"
     con_token = bool(os.getenv("META_TOKEN"))
     solo_directo = con_token and os.getenv("META_COMPARAR") != "1"
     if not con_token:
@@ -757,7 +1020,7 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
     if con_token:
         directas, err_meta = _gasto_meta(cuentas[es_meta], desde, hasta)
 
-    por_sm = cuentas[~es_meta] if solo_directo else cuentas
+    por_sm = cuentas[~es_meta & ~es_pinterest] if solo_directo else cuentas[~es_pinterest]
     if con_supermetrics:
         filas_sm, err_sm = _gasto_supermetrics(por_sm, desde, hasta)
     else:
@@ -785,6 +1048,10 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
         errores = [e for e in err_meta + err_sm
                    if tuple(e.split(":")[0].split("/")) not in con_fila]
 
+    filas_pin, err_pin = _gasto_pinterest(cuentas[es_pinterest], desde, hasta)
+    filas = list(filas) + filas_pin
+    errores = list(errores) + err_pin
+
     if errores and not filas:
         raise ErrorGasto(
             f"fallaron las {len(errores)} cuentas y no se trajo ni una fila. "
@@ -794,7 +1061,7 @@ def gasto_publicidad(cuentas: pd.DataFrame, desde: date, hasta: date,
                         len(errores), len(cuentas), "; ".join(errores[:3]))
 
     if not filas:
-        if not con_token and not con_supermetrics:
+        if not con_token and not con_supermetrics and not es_pinterest.any():
             # No se le pregunto a nadie: no es un vacio, es que no tocaba.
             logging.info("  gasto publicitario: en esta corrida no se pidio nada "
                          "(Supermetrics va cada %d h y no hay META_TOKEN).",
@@ -1754,6 +2021,10 @@ SHOPIFY_CANAL = {
     "google": "Google", "google_ads": "Google", "googleads": "Google",
     "adwords": "Google",
     "tiktok": "TikTok", "tiktok_ads": "TikTok", "tiktokads": "TikTok",
+    # ⚠ Solo por UTM de pago: el `epik` que Pinterest pone en los enlaces NO entra en
+    # CLICK_IDS_PAGO porque no se pudo confirmar que solo lo lleven los anuncios
+    # (mismo criterio que `fbclid`).
+    "pinterest": "Pinterest", "pinterest_ads": "Pinterest", "pinterestads": "Pinterest",
 }
 
 #: Un `utm_medium` que significa «esto lo trajo un anuncio».
@@ -2009,6 +2280,10 @@ def cargar(desde: str | None = None, solo_trm: bool = False,
             _shopify_sondear_inactivos(loader)
         except Exception as exc:                            # noqa: BLE001
             logging.error("sondeo de tiendas inactivas: %s", exc)
+        try:
+            _pinterest_sondear_inactivas(loader)
+        except Exception as exc:                            # noqa: BLE001
+            logging.error("sondeo de Pinterest: %s", exc)
 
     # 4) Atribucion por canal.
     try:
@@ -2033,19 +2308,23 @@ HISTORIA_DESDE = date(2026, 1, 1)
 MODELO_HISTORIA = "marketing_shopify_historia"
 
 
-def _tramo_historia(marca: date | None, hoy: date) -> tuple[date, date] | None:
+def _tramo_historia(marca: date | None, hoy: date,
+                    piso: date | None = None) -> tuple[date, date] | None:
     """
     El siguiente tramo que falta, hacia atras, o `None` si ya esta todo.
 
     Un mes de calendario por corrida. Sin marca, se parte del arranque de la
     ventana normal (`hoy - DIAS_VENTANA`), que es lo que `cargar()` ya mantiene.
+    `piso` es hasta donde se puede bajar: `HISTORIA_DESDE`, salvo una fuente que no
+    da mas atras (Pinterest, 90 dias).
     """
+    piso = piso or HISTORIA_DESDE
     if marca is None:
         marca = hoy - timedelta(days=DIAS_VENTANA)
-    if marca <= HISTORIA_DESDE:
+    if marca <= piso:
         return None
     hasta = marca - timedelta(days=1)
-    return max(HISTORIA_DESDE, hasta.replace(day=1)), hasta
+    return max(piso, hasta.replace(day=1)), hasta
 
 
 def _fuentes_web(paises: pd.DataFrame) -> list[str]:
@@ -2125,24 +2404,58 @@ def _rellenar_historia_meta(loader, cuentas: pd.DataFrame, hoy: date,
 
     La marca solo avanza si NINGUNA cuenta fallo. Un mes sin gasto es legitimo.
     """
-    if not os.getenv("META_TOKEN") or cuentas.empty:
+    if not os.getenv("META_TOKEN"):
         return None
-    meta = cuentas[cuentas["plataforma"] == "Meta"]
-    if meta.empty:
+    return _rellenar_historia_gasto(loader, cuentas, hoy, seco, plataforma="Meta",
+                                    traer=_gasto_meta, prefijo=MODELO_HISTORIA_META)
+
+
+#: Prefijo de la marca de la historia del gasto de Pinterest.
+MODELO_HISTORIA_PINTEREST = "marketing_pinterest_historia"
+
+
+def _rellenar_historia_pinterest(loader, cuentas: pd.DataFrame, hoy: date,
+                                 seco: bool = False) -> tuple | None:
+    """
+    Un mes hacia atras del gasto de Pinterest, hasta donde su API deja (90 dias).
+    Lo anterior necesita los informes asincronos, que no estan escritos.
+    """
+    if not all(_pinterest_credencial()):
         return None
-    modelo = MODELO_HISTORIA_META + ":" + ",".join(sorted(meta["cuenta_id"].astype(str)))
-    tramo = _tramo_historia(_marca(loader, modelo), hoy)
+    piso = max(HISTORIA_DESDE, hoy - timedelta(days=PINTEREST_DIAS_ATRAS))
+    return _rellenar_historia_gasto(
+        loader, cuentas, hoy, seco, plataforma="Pinterest", prefijo=MODELO_HISTORIA_PINTEREST,
+        traer=lambda c, d, h: _gasto_pinterest(c, d, h, hoy=hoy), piso=piso)
+
+
+def _rellenar_historia_gasto(loader, cuentas: pd.DataFrame, hoy: date, seco: bool, *,
+                             plataforma: str, traer, prefijo: str,
+                             piso: date | None = None) -> tuple | None:
+    """
+    Un tramo de la historia del gasto de UNA plataforma que va directa (sin
+    Supermetrics). Escribe solo esa plataforma y por la misma clave que la carga
+    normal. La marca depende de las cuentas, asi que una cuenta nueva trae su
+    historia sola, y solo avanza si NINGUNA cuenta fallo. Un mes sin gasto es
+    legitimo.
+    """
+    if cuentas.empty:
+        return None
+    sub = cuentas[cuentas["plataforma"] == plataforma]
+    if sub.empty:
+        return None
+    modelo = prefijo + ":" + ",".join(sorted(sub["cuenta_id"].astype(str)))
+    tramo = _tramo_historia(_marca(loader, modelo), hoy, piso)
     if tramo is None:
         return None
     desde, hasta = tramo
-    logging.info("Historia de Meta (directo): falta desde %s; se carga %s -> %s.",
-                 HISTORIA_DESDE, desde, hasta)
+    logging.info("Historia de %s (directo): falta desde %s; se carga %s -> %s.",
+                 plataforma, piso or HISTORIA_DESDE, desde, hasta)
 
-    filas, errores = _gasto_meta(meta, desde, hasta)
+    filas, errores = traer(sub, desde, hasta)
     if errores:
-        logging.warning("  [aviso] historia de Meta: el tramo %s -> %s tuvo errores "
+        logging.warning("  [aviso] historia de %s: el tramo %s -> %s tuvo errores "
                         "(%s). La marca no avanza y se reintenta en la proxima "
-                        "corrida.", desde, hasta, "; ".join(errores[:3]))
+                        "corrida.", plataforma, desde, hasta, "; ".join(errores[:3]))
         return None
     if seco:
         return desde, hasta
@@ -2150,8 +2463,9 @@ def _rellenar_historia_meta(loader, cuentas: pd.DataFrame, hoy: date,
         upsert(loader, pd.DataFrame(filas), "bi_marketing_gasto_dia",
                pk=["fecha", "pais", "plataforma"], schema=SCHEMA)
     _marcar(loader, modelo, desde)
-    logging.info("  historia de Meta: %d filas, cargado hasta %s%s.", len(filas), desde,
-                 " — COMPLETA" if desde <= HISTORIA_DESDE else "")
+    logging.info("  historia de %s: %d filas, cargado hasta %s%s.", plataforma,
+                 len(filas), desde,
+                 " — COMPLETA" if desde <= (piso or HISTORIA_DESDE) else "")
     return desde, hasta
 
 
@@ -2182,6 +2496,10 @@ def rellenar_historia(seco: bool = False, hoy: date | None = None) -> tuple | No
         _rellenar_historia_meta(loader, cuentas, hoy, seco)
     except Exception as exc:                                # noqa: BLE001
         logging.error("historia de Meta: %s", exc)
+    try:
+        _rellenar_historia_pinterest(loader, cuentas, hoy, seco)
+    except Exception as exc:                                # noqa: BLE001
+        logging.error("historia de Pinterest: %s", exc)
 
     fuentes = [] if paises.empty else _fuentes_web(paises)
     if not fuentes:
