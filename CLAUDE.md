@@ -51,6 +51,19 @@ Documentación extendida y roadmap del DW: `docs/ARQUITECTURA_DW.md`.
   retailer que pierde más de la mitad de sus unidades (se salta con `--forzar`) y «sin cambios» (no
   recarga, para no mover `_loaded_at`). Tests: `python -m unittest tests.test_cclave_intranet`.
   Ver `docs/cuentas_clave_migracion.md`.
+- `cargar_ecommerce.py` — **CONCILIACIÓN E-COMMERCE (2026-12-22)**: pedidos y transacciones de la
+  tienda Shopify de Colombia y pedidos y facturas de cliente de Odoo a `marts.bi_shopify_pedido`,
+  `bi_shopify_transaccion`, `bi_ecommerce_pedido_odoo` y `bi_ecommerce_factura_odoo`, que lee el
+  cruce de la intranet (`apps/conciliacion`). DDL `41_ecommerce_conciliacion.sql`. Lo llama
+  `run_dw.py` en el tick `:00`; incremental por `write_date` / `updatedAt` menos 2 h, con las claves
+  `ecommerce_*` de `etl_control`. A mano: `estado`, `cargar [--seco|--completo]` y `comparar --dia`,
+  que relee un día de las fuentes y lo compara columna a columna con `marts`.
+  ⚠⚠ Las tablas se cargaron a mano el 2026-12-17 desde el equipo de Sebastián y su cargador
+  **nunca llegó a GitHub**: este se reconstruyó leyendo producción, y `comparar` del 16-dic y del
+  28-feb dio **todas las columnas iguales** (solo difiere lo que Odoo o Shopify cambiaron después).
+  ⚠ Las facturas van **sin borradores**: si una vuelve a borrador se BORRA, porque el cruce la
+  listaría como anulada. ⚠ Un pedido con 50 transacciones o más se pide entero aparte: guardarlo a
+  medias haría que el cruce no encontrara el pago bueno. Tests: `python -m unittest tests.test_ecommerce`.
 - `cargar_cuentas_clave.py` — el cargador ANTERIOR, desde Drive. ⚠⚠ **BLOQUEADO desde el 2026-11-23**:
   reemplaza la tabla entera con lo que haya en Drive, y para LASKIN, Locatel, Novaventa y Pasteur los
   Excel del histórico ya no están allí. Sus comandos de solo lectura siguen funcionando.
@@ -991,6 +1004,9 @@ definidos por el admin). **Contrato de datos completo:
   tienda por pais**) y `GA4_CREDENTIALS_JSON` / `GSC_CREDENTIALS_JSON` **no** (medido en el log
   del 2026-11-20: «ninguna tienda tiene credenciales»). Sin ellas `cargar_marketing.py` carga
   la TRM y el gasto, y deja la venta web vacia.
+  ✅ **Corregido el 2026-12-22**: en el servicio `analisis_datos` de Railway SÍ están las de
+  Colombia (`SHOPIFY_SHOP_CO` + el par de client credentials, con `read_all_orders`), medido con
+  `railway run` y sin imprimir valores. En el `.env` local NO están.
   ⚠⚠ **Desde el 1-ene-2026 Shopify NO deja crear apps desde el admin de la tienda** (las de
   «Desarrollar apps», con token fijo). Las nuevas son del **Dev Dashboard** y dan client ID +
   secret: el loader los canjea en **cada corrida** por un token de **24 h**

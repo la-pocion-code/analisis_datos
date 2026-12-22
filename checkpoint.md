@@ -45,6 +45,7 @@ Todas las hojas alimentan la **intranet** (`proyecto pocion/intranet`, otro repo
 | **Marketing** | 🟡 parcial | `31` | 3 | `:00` | [dashboards](docs/dashboards_intranet.md) |
 | **Compras** | ✅ **nueva (2026-08-12)** | `34`,`35` | 4 | cada tick | [dashboards §12](docs/dashboards_intranet.md) |
 | **Mapa de clientes** | ✅ **país/depto/municipio; coordenada, barrio y comuna oficiales ACUMULANDO a diario (cron geocodificar, 2026-10-13)** | `39` | 1 | `:00` | [georreferenciacion_clientes](docs/georreferenciacion_clientes.md) |
+| **Conciliación e-commerce** (tablas, sin MV) | ✅ **carga incremental (2026-12-22)**: Shopify CO y Odoo para el cruce de la intranet | `41` | 0 | `:00` | `cargar_ecommerce.py` (docstring) |
 
 **30 MV en total.** DDL en `sql/marts/NN_*.sql` (todos idempotentes).
 ⚠ **`24_rol_intranet.sql` se re-ejecuta DESPUÉS de cualquier DDL que recree una MV**: los `GRANT` a
@@ -86,6 +87,7 @@ Detalle completo y cuándo usar cada uno: **[`docs/GUIA_OPERACION.md`](docs/GUIA
 | Cliente / producto / centro de costo / **OC** nuevo | `python etl_dw_marts.py --dims` |
 | Un mes no cuadra (partida doble ≠ 0) | `python etl_dw_marts.py --rebuild --desde … --hasta …` |
 | Refrescar tableros a mano | `python refrescar_mv_dashboards.py [--mv …]` |
+| Conciliación e-commerce: hasta dónde llega / cargar / probar contra la fuente | `python cargar_ecommerce.py estado` · `cargar [--seco]` · `comparar --dia AAAA-MM-DD` (Shopify: con `railway run -s analisis_datos`) |
 | Rellenos de una sola vez (**no** los corre el cron) | `--backfill-iva` · `--backfill-compras` · `--backfill-terceros` · `--backfill-productos` |
 
 ⚠ **`--dims` NO puebla un campo NUEVO de dimensión**: va por `write_date` y solo relee lo que cambió

@@ -9,6 +9,8 @@ Odoo directo por XML-RPC, no de `raw`. En cada disparo decide qué correr según
                                     nuevo). Salta los pasos de coste FIJO.
 - Tick de la hora en punto (:00):   corrida COMPLETA (además: kits, nombre comercial y todos los
                                     pasos de cierre — reversos, puentes NC/ND, categoría, PUC).
+- Tick de cierre, además:           marketing, cuentas clave y la CONCILIACIÓN E-COMMERCE
+                                    (`cargar_ecommerce.py`: Shopify y Odoo para la intranet).
 - Siempre, al final:                REFRESCO de las vistas materializadas de los dashboards.
 - Días 3 y 24, 03h (tick :00):      además RECREACIÓN del año actual (--rebuild) → refleja borrados.
 
@@ -152,6 +154,19 @@ def main(conn):
             cargar_cclave_intranet.cargar(refrescar_mv=False)
         except Exception:
             logging.exception("Fallo en la carga de cuentas clave desde la intranet")
+
+    # 2d) CONCILIACIÓN E-COMMERCE: pedidos y transacciones de Shopify y pedidos y facturas de
+    #     Odoo a `marts`, para el cruce de la intranet (`cargar_ecommerce.py`). Una vez por hora
+    #     basta: los archivos de las pasarelas se suben a mano, y la intranet ya no da por
+    #     descuadrado lo que el almacén todavía no tiene (calcula hasta dónde llega).
+    #     ⚠ Import perezoso y sin tocar `ok`, por lo mismo que marketing: que Shopify no
+    #     responda no puede tumbar el ETL de Odoo ni repetir el cierre.
+    if completa:
+        try:
+            import cargar_ecommerce
+            cargar_ecommerce.cargar()
+        except Exception:
+            logging.exception("Fallo en la carga de la conciliación e-commerce")
 
     # 3) Refresco de las vistas materializadas que leen los dashboards de la
     #    intranet. Va AL FINAL para que recoja también lo que trajo el rebuild.
